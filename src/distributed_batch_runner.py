@@ -20,6 +20,7 @@ if module_path not in sys.path:
 
 from agents.agents import ProgramAgent, AnalysisAgent
 from engine.engine import Engine
+from engine.engine_utils import add_model_arguments
 from engine.predefined_modules import ModulesList
 from prompts.modules import MODULES_SIGNATURES_MMSI
 
@@ -165,7 +166,9 @@ def gpu_worker_process(
         modules_list = ModulesList(
             models_path=args.models_path,
             dataset=args.dataset,
-            vqa_model=args.model_name
+            vqa_model=args.find_obj_model,
+            sog_model=args.sog_model,
+            main_model=args.model_name,
         )
         logger.info(f"Moving models to {device}...")
 
@@ -219,7 +222,6 @@ def gpu_worker_process(
                     results_folder_path=question_results_path,
                     module_list=modules_list,
                     dataset=args.dataset,
-                    vqa_model=args.model_name,
                     models_path=args.models_path
                 )
 
@@ -349,10 +351,7 @@ def main():
     parser.add_argument("--image-pth", default="dataset/MMSI-Bench")
     parser.add_argument("--models-path", default="src/models")
     parser.add_argument("--results-pth", default="src/results/")
-    parser.add_argument("--model-name", default="gemini-3.1-flash-lite-preview",
-                       choices=["gemini-3.1-flash-lite-preview", "gemini-2.5-flash", "gemini-2.5-pro",
-                               "gemini-2.0-flash", "gpt-4o", "gpt-4o-mini"])
-    parser.add_argument("--prompt-mode", default="text", choices=["text", "with-image"])
+    add_model_arguments(parser)
     parser.add_argument("--max-iterations", type=int, default=5,
                        help="Maximum PA-RA iterations per question (default: 5)")
 
@@ -492,6 +491,10 @@ def main():
         f.write("Distributed Two-Agent MSSR Batch Processing Summary\n")
         f.write("=" * 60 + "\n")
         f.write(f"GPUs Used: {gpu_ids}\n")
+        f.write(f"Model: {args.model_name}\n")
+        f.write(f"SOG model: {args.sog_model}\n")
+        f.write(f"Object search model: {args.find_obj_model}\n")
+        f.write(f"Prompt mode: {args.prompt_mode}; max iterations: {args.max_iterations}\n")
         f.write(f"Total Questions: {total_questions}\n")
         f.write(f"Successfully Processed: {successful_count}\n")
         f.write(f"Success Rate: {overall_success_rate:.4f}\n")
@@ -522,19 +525,3 @@ def main():
 if __name__ == "__main__":
     mp.set_start_method('spawn', force=True)
     main()
-
-
-"""
-python src/distributed_batch_runner.py \
-    --annotations-json dataset/MMSI-Bench/mmsi_bench.json \
-    --model-name gemini-2.5-flash \
-    --prompt-mode with-image \
-    --gpu-ids "0,1,2,3"
-
-python src/distributed_batch_runner.py \
-    --annotations-json dataset/ViewSpatial-Bench/ViewSpatial-Bench_processed.json \
-    --model-name gemini-2.5-flash \
-    --prompt-mode with-image \
-    --gpu-ids "0,1,2,3" \
-    --image-pth dataset/ViewSpatial-Bench
-"""

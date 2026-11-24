@@ -6,6 +6,7 @@ import torch
 import numpy as np
 from datetime import datetime
 import json
+from engine.engine_utils import add_model_arguments
 from engine.predefined_modules import ModulesList
 import traceback
 
@@ -45,7 +46,9 @@ class MSSRService:
         self.modules_list = ModulesList(
             models_path=args.models_path,
             dataset=args.dataset,
-            vqa_model=args.model_name
+            vqa_model=args.find_obj_model,
+            sog_model=args.sog_model,
+            main_model=args.model_name,
         )
 
         print("MSSR Service initialized successfully!")
@@ -90,7 +93,6 @@ class MSSRService:
             results_folder_path=results_folder_path,
             module_list=self.modules_list,
             dataset=self.args.dataset,
-            vqa_model=self.args.model_name,
             models_path=self.args.models_path
         )
 
@@ -164,18 +166,7 @@ def main():
                        help="Path to directory containing models")
     parser.add_argument("--results-pth", default="src/results/",
                        help="Path to directory to save results")
-    parser.add_argument("--model-name", default="gemini-3.1-flash-lite-preview",
-                       choices=[
-                           "gemini-3.1-flash-lite-preview",
-                           "gemini-2.5-flash",
-                           "gemini-2.5-pro",
-                           "gemini-2.0-flash",
-                           "gpt-4o",
-                           "gpt-4o-mini",
-                       ],
-                       help="Model name (default: %(default)s)")
-    parser.add_argument("--prompt-mode", default="text", choices=["text", "with-image"],
-                       help="Prompt mode (default: %(default)s)")
+    add_model_arguments(parser)
     parser.add_argument("--max-iterations", type=int, default=5,
                        help="Maximum PA-RA iterations (default: %(default)s)")
 
@@ -187,15 +178,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-"""
-Usage examples:
-
-python src/runner_2agents.py --model-name gemini-3.1-flash-lite-preview --prompt-mode text
-
-python src/runner_2agents.py --model-name gemini-2.5-flash --prompt-mode with-image
-
-python src/runner_2agents.py --model-name gemini-2.5-flash --prompt-mode text \\
-    --annotations-json dataset/ViewSpatial-Bench/ViewSpatial-Bench_processed.json \\
-    --image-pth dataset/ViewSpatial-Bench
-"""

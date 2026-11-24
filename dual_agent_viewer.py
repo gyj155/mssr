@@ -309,6 +309,8 @@ class DualAgentResultsExplorer:
                     "executable_program": iter_path / "executable_program.py",
                     "result_json": iter_path / "result.json",
                     "trace_html": iter_path / "trace.html",
+                    "iteration_result": iter_path / "iteration_result.json",
+                    "final_reasoning": iter_path.parent / "final_reasoning.json",
                     "analysis_html": analysis_html
                 }
                 files_status = {name: fp.exists() if fp else False for name, fp in files.items()}

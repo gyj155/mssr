@@ -54,15 +54,30 @@ class ModelRequestError(RuntimeError):
         self.quota_exhausted = quota_exhausted
 
 
+DEFAULT_MODEL = "gpt-6-luna"
+
+
+def add_model_arguments(parser):
+    parser.add_argument("--model-name", default=DEFAULT_MODEL,
+                        help="Perception and reasoning agents (default: %(default)s)")
+    parser.add_argument("--sog-model", default=DEFAULT_MODEL,
+                        help="Situated orientation grounding (default: %(default)s)")
+    parser.add_argument("--find-obj-model", "--vqa-model", default=DEFAULT_MODEL,
+                        help="Object search and candidate selection (default: %(default)s)")
+    parser.add_argument("--prompt-mode", choices=("with-image", "text"), default="with-image",
+                        help="Content of perception prompts (default: %(default)s)")
+
+
 class Generator:
     SUPPORTED_MODELS = [
-        "gpt-4o-2024-11-20", "gemini-3.1-flash-lite",
-        "gemini-3.5-flash", "gemini-3.1-pro-preview",
-        # deprecated "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash","gpt-4o", "gpt-4o-mini",
-
+        DEFAULT_MODEL,
+        # Legacy models remain selectable for existing runs and will be deprecated in MSSR.
+        "gpt-4o", "gpt-4o-mini", "gpt-4o-2024-11-20",
+        "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-3.5-flash",
+        "gemini-3.1-pro-preview", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash",
     ]
 
-    def __init__(self, model_name="gemini-3.1-flash-lite", temperature=0.7):
+    def __init__(self, model_name=DEFAULT_MODEL, temperature=0.7):
         self.temperature = temperature
         self.model_name = model_name
         self.custom_endpoint = bool(os.getenv("API_BASE_URL"))
@@ -197,8 +212,10 @@ class Generator:
                         options["max_tokens"] = budget
                     if self.thinking_level is not None:
                         options["extra_body"] = {"reasoning_effort": self.thinking_level.lower()}
+                    if self.model_name != "gpt-6-luna":
+                        options["temperature"] = self.temperature
                     response = self.client.chat.completions.create(
-                        model=self.model_name, messages=messages, temperature=self.temperature, **options)
+                        model=self.model_name, messages=messages, **options)
                     choice = response.choices[0] if response.choices else None
                     output = choice.message.content or "" if choice else ""
                     actual_model = response.model

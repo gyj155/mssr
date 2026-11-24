@@ -4,6 +4,7 @@ import json
 import base64
 import io
 import re
+import ast
 from tqdm import tqdm
 from PIL import Image
 
@@ -11,14 +12,15 @@ module_path = os.path.abspath(os.path.join(".."))
 if module_path not in sys.path:
     sys.path.append(module_path)
 
-from engine.engine_utils import Generator
-from prompts.analysis_prompt import REASONING_AGENT_PROMPT
+from engine.engine_utils import DEFAULT_MODEL, Generator
+from prompts.analysis_prompt import REASONING_AGENT_PROMPT, FINAL_REASONING_PROMPT
+from prompts.data_collection_prompt import PA_EXECUTION_RULES
 
 
 class Agent:
     def __init__(
         self,
-        model_name="gemini-3.1-flash-lite-preview",
+        model_name=DEFAULT_MODEL,
         write_results=True,
         dataset="mmsi-bench",
     ):
@@ -29,7 +31,7 @@ class Agent:
 
 class ProgramAgent(Agent):
     def __init__(
-        self, api_agent=None, model_name="gemini-3.1-flash-lite-preview", write_results=True, dataset="mmsi-bench", predef_signatures=None, prompt_mode="text"
+        self, api_agent=None, model_name=DEFAULT_MODEL, write_results=True, dataset="mmsi-bench", predef_signatures=None, prompt_mode="with-image"
     ):
         super().__init__(model_name, write_results, dataset=dataset)
         self.api_agent = api_agent
@@ -44,34 +46,51 @@ class ProgramAgent(Agent):
         else:
             return output
 
+    def _recover_program(self, output, messages):
+        attempts = []
+        for attempt in range(3):
+            attempts.append(output)
+            output = re.sub(r"```(?:python)?", "", output, flags=re.IGNORECASE).strip()
+            program = re.findall(r"<program>(.*?)</program>", output, re.DOTALL | re.IGNORECASE)
+            if not program:
+                candidate = output
+                if len(re.findall(r"<program>", output, re.IGNORECASE)) == 1 and not re.search(r"</program>", output, re.IGNORECASE):
+                    candidate = re.split(r"<program>", output, flags=re.IGNORECASE)[1].strip()
+                try:
+                    tree = ast.parse(candidate)
+                    if any(isinstance(node, ast.Name) and node.id == "analysis_data" for node in ast.walk(tree)):
+                        program = [candidate]
+                except SyntaxError:
+                    pass
+            if program and program[0].strip():
+                return program, output, messages, attempts
+            if attempt < 2:
+                messages = list(messages) + [{"role": "user", "content": "No executable program was found. Return Python code inside <program></program>, using the available tools and writing analysis_data. Collect observations and measurements; do not answer the multiple-choice question. If a measurement is unavailable, record the missing dependency in analysis_data. Do not add comments."}]
+                output, messages = self.generator.generate(None, messages)
+        return [], output, messages, attempts
+
+    def _generate_with_scene(self, prompt, image_paths, folder):
+        content = prompt
+        if self.prompt_mode == "with-image":
+            content = [{"type": "text", "text": prompt}]
+            for index, path in enumerate(image_paths):
+                with Image.open(os.path.join(folder or "", path)) as image, io.BytesIO() as buffer:
+                    image.save(buffer, format="PNG")
+                    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+                content.append({"type": "text", "text": f"Figure {index + 1}, available as images[{index}]"})
+                content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}})
+        messages = [{"role": "system", "content": PA_EXECUTION_RULES}, {"role": "user", "content": content}]
+        return self.generator.generate("", messages=messages)
+
     def __call__(self, question, prompt, images_folder_path=None):
 
         prompt_text = prompt.format(predef_signatures=self.predef_signatures, question=question["question"])
 
-        if self.prompt_mode == "with-image":
-            messages = [{"type": "text", "text": prompt_text}]
-            for image_path in question["image_paths"]:
-                prompt_text += "Images of the question are given to help you solve the question better."
-                full_image_path = os.path.join(images_folder_path, image_path)
-                image = Image.open(full_image_path)
-                buffered = io.BytesIO()
-                image.save(buffered, format="PNG")
-                base64_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                messages.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{base64_image}"},
-                        "detail": "low"
-                    }
-                )
-
-            output, messages = self.generator.generate("", messages=[{"role": "user", "content": messages}])
-        else:
-            output, messages = self.generator.generate(prompt_text)
+        output, messages = self._generate_with_scene(prompt_text, question["image_paths"], images_folder_path)
 
         output = self.remove_substring(output, "```python")
         output = self.remove_substring(output, "```")
-        program = re.findall(r"<program>(.*?)</program>", output, re.DOTALL)
+        program, output, messages, attempts = self._recover_program(output, messages)
         self.programs.append(
             {
                 "image_paths": question["image_paths"],
@@ -79,6 +98,7 @@ class ProgramAgent(Agent):
                 "program": program,
                 "prompt": prompt_text,
                 "output": output,
+                "generation_attempts": attempts,
                 "messages": messages,
                 "model_name": self.generator.model_name,
             }
@@ -104,30 +124,14 @@ class ProgramAgent(Agent):
             question=question["question"],
             request=request_text,
             current_information_set=current_info_set,
+            previous_codes="\n\n".join(p.get("executed_code", "\n".join(p["program"])) for p in self.programs),
         )
 
-        if self.prompt_mode == "with-image":
-            messages = [{"type": "text", "text": prompt_text}]
-            for image_path in question["image_paths"]:
-                full_image_path = os.path.join(images_folder_path, image_path)
-                image = Image.open(full_image_path)
-                buffered = io.BytesIO()
-                image.save(buffered, format="PNG")
-                base64_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                messages.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{base64_image}"},
-                        "detail": "low"
-                    }
-                )
-            output, messages = self.generator.generate("", messages=[{"role": "user", "content": messages}])
-        else:
-            output, messages = self.generator.generate(prompt_text)
+        output, messages = self._generate_with_scene(prompt_text, question["image_paths"], images_folder_path)
 
         output = self.remove_substring(output, "```python")
         output = self.remove_substring(output, "```")
-        program = re.findall(r"<program>(.*?)</program>", output, re.DOTALL)
+        program, output, messages, attempts = self._recover_program(output, messages)
         self.programs.append(
             {
                 "image_paths": question["image_paths"],
@@ -135,6 +139,7 @@ class ProgramAgent(Agent):
                 "program": program,
                 "prompt": prompt_text,
                 "output": output,
+                "generation_attempts": attempts,
                 "messages": messages,
                 "model_name": self.generator.model_name,
                 "iteration_type": "targeted",
@@ -253,7 +258,7 @@ class ProgramAgent(Agent):
 
 class AnalysisAgent(Agent):
     def __init__(
-        self, model_name="gemini-3.1-flash-lite-preview", write_results=True, dataset="mmsi-bench", max_retries=3
+        self, model_name=DEFAULT_MODEL, write_results=True, dataset="mmsi-bench", max_retries=3
     ):
         super().__init__(model_name, write_results, dataset=dataset)
         self.analyses = []
@@ -265,135 +270,176 @@ class AnalysisAgent(Agent):
         else:
             return output
 
+    def _geometry_audit(self, program_code):
+        try:
+            tree = ast.parse(program_code)
+        except SyntaxError:
+            return []
+        bindings = {ast.unparse(target): node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, (ast.Name, ast.Subscript))}
+        def resolve(node, depth=0):
+            if isinstance(node, ast.Call) and node.args and ((isinstance(node.func, ast.Attribute) and node.func.attr in ("array", "asarray")) or (isinstance(node.func, ast.Name) and node.func.id in ("array", "asarray"))):
+                return resolve(node.args[0], depth + 1) if depth < 8 else node
+            if isinstance(node, (ast.Name, ast.Subscript)) and ast.unparse(node) in bindings and depth < 8:
+                return resolve(bindings[ast.unparse(node)], depth + 1)
+            return node
+        def argument(call, index, name):
+            return next((k.value for k in call.keywords if k.arg == name),
+                        call.args[index] if len(call.args) > index else ast.Constant(None))
+        def same(left, right):
+            return ast.dump(resolve(left)) == ast.dump(resolve(right))
+        def camera_component(node):
+            node = resolve(node)
+            if not isinstance(node, ast.Subscript) or not isinstance(node.slice, ast.Constant):
+                return None
+            if node.slice.value not in ("forward", "right", "up"):
+                return None
+            call = resolve(node.value)
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "object_relative_to_camera":
+                return None
+            index = resolve(argument(call, 1, "image_id"))
+            if isinstance(index, ast.Constant) and type(index.value) is int:
+                return node.slice.value, index.value
+            return None
+        notes = []
+        frame_pairs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+                left, right = camera_component(node.left), camera_component(node.right)
+                if left and right and left[0] == right[0] and left[1] != right[1]:
+                    pair = tuple(sorted((left[1], right[1])))
+                    if pair not in frame_pairs:
+                        frame_pairs.add(pair)
+                        notes.append({"line": node.lineno, "issue": f"Subtracted components use different camera frames (image_id {pair[0]} and {pair[1]}). This is not a displacement in one fixed frame. For object motion, transform both world positions with the same reference image_id before subtracting; distinguish this from changes in camera-relative observations."})
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "relative_position_from_observer":
+                facing = resolve(argument(node, 1, "observer_facing"))
+                normal = resolve(argument(node, 3, "ground_normal"))
+                for label, value in (("Observer facing", facing), ("Ground normal", normal)):
+                    if isinstance(value, (ast.List, ast.Tuple)):
+                        notes.append({"line": node.lineno, "issue": label + " is a literal vector. Verify it matches a retained measurement or an explicit coordinate premise. An assumed world axis cannot replace measured facing or the reconstructed ground normal; request the missing measurement before using this frame."})
+                if isinstance(facing, ast.BinOp) and isinstance(facing.op, ast.Sub) and same(facing.left, argument(node, 2, "object_position")) and same(facing.right, argument(node, 0, "observer_position")):
+                    notes.append({"line": node.lineno, "issue": "Observer facing is defined toward the queried target. This is justified only when the question explicitly says the observer faces that target; otherwise it forces the answer to be front."})
+            if node.func.id == "calibrate_from_vector":
+                vector = resolve(argument(node, 1, "direction_vector"))
+                if isinstance(vector, ast.Call) and isinstance(vector.func, ast.Attribute) and vector.func.attr in ("array", "asarray") and vector.args:
+                    vector = resolve(vector.args[0])
+                if isinstance(vector, (ast.List, ast.Tuple)):
+                    try:
+                        ast.literal_eval(vector)
+                        notes.append({"line": node.lineno, "issue": "Calibration uses a literal world vector. A statement such as 'the window faces north' does NOT establish that its facing is world +Z. First measure that facing using SOG or a justified reference, then label it north. A literal vector is valid only when the question explicitly maps the reconstruction axis itself, or the values come from a recorded measurement."})
+                    except (ValueError, TypeError):
+                        pass
+            if node.func.id != "calculate_direction":
+                continue
+            target = argument(node, 1, "target_3d_point")
+            center = argument(node, 2, "center_3d_point")
+            if isinstance(target, ast.Constant) and target.value is None:
+                notes.append({"line": node.lineno, "issue": "The target is the scene centroid. This does not identify which candidate object or area lies in a requested direction."})
+            calibration = resolve(argument(node, 0, "calibration_info"))
+            if not isinstance(calibration, ast.Call) or not isinstance(calibration.func, ast.Name):
+                continue
+            circular = False
+            if calibration.func.id == "calibrate_directions":
+                circular = same(target, argument(calibration, 1, "target_3d_point")) and same(center, argument(calibration, 2, "center_3d_point"))
+            elif calibration.func.id == "calibrate_from_vector":
+                vector = resolve(argument(calibration, 1, "direction_vector"))
+                circular = isinstance(vector, ast.BinOp) and isinstance(vector.op, ast.Sub) and same(vector.left, target) and same(vector.right, center)
+            if circular:
+                notes.append({"line": node.lineno, "issue": "The queried relation is also the calibration reference. This can check an explicitly known relation, but cannot establish an unknown direction or facing."})
+        return notes
+
     def curate_and_decide(self, question_data, program_code, tools_definitions, information_set_text, iteration=0, force_decide=False):
-        """Run the reasoning agent's curation and decision process.
-
-        The reasoning agent examines the information set, curates it (keeps relevant
-        items, discards irrelevant ones), and either decides on an answer or requests
-        additional information from the perception agent.
-
-        Args:
-            question_data: Question dict with 'question' key
-            program_code: The perception agent's code (for context)
-            tools_definitions: Available tool API signatures
-            information_set_text: Formatted text of the current information set
-            iteration: Current iteration number
-            force_decide: If True, force RA to make a decision (no Request allowed)
-
-        Returns:
-            dict with keys:
-                - "type": "decide" or "request"
-                - "answer": str or None (only for "decide")
-                - "request_text": str or None (only for "request")
-                - "full_output": str (raw LLM output)
-                - "curated_set": str (extracted curated set text)
-        """
-        prompt_text = REASONING_AGENT_PROMPT.format(
-            question=question_data["question"],
-            program_code=program_code,
-            tools_definitions=tools_definitions,
-            information_set=information_set_text,
-        )
-
-        if iteration > 0 and not force_decide:
-            prompt_text += f"\n\nNote: This is iteration {iteration + 1}. Previous requests have already been fulfilled. Carefully check if the information is now sufficient."
-
+        valid_keys = set(json.loads(information_set_text))
+        prompt = REASONING_AGENT_PROMPT.format(question=question_data["question"],
+            program_code=program_code, tools_definitions=tools_definitions,
+            information_set=information_set_text)
+        prompt += f"\nCurrent PA-RA cycle: {iteration + 1}."
+        prompt += "\nOnly these top-level keys can appear in keep_keys: " + json.dumps(sorted(valid_keys))
+        geometry_audit = self._geometry_audit(program_code)
+        prompt += "\nGeometry checks requiring review against the question: " + json.dumps(geometry_audit)
+        previous_requests = [a["request_text"] for a in self.analyses
+                             if a.get("question_id") == question_data["id"] and a.get("request_text")]
+        prompt += "\nRequests already executed: " + json.dumps(previous_requests)
         if force_decide:
-            prompt_text += """
-
-CRITICAL: This is the FINAL iteration. You have NO more chances to request data.
-You MUST output <Decide> with your best answer NOW. Do NOT output <Request>.
-Even if the information is incomplete, use whatever data is available to make your best judgment.
-You MUST choose one of A, B, C, or D. Analyze each option and pick the most likely one.
-Output format: <Decide>...reasoning...<answer>X</answer></Decide>"""
-
-        output, messages = self.generator.generate(prompt_text)
-
-        result = self._parse_decision(output)
-        result["full_output"] = output
-        result["messages"] = messages
-        result["iteration"] = iteration
-
-        self.analyses.append({
-            "question_id": question_data.get("id", "unknown"),
-            "question": question_data["question"],
-            "iteration": iteration,
-            "decision_type": result["type"],
-            "answer": result.get("answer"),
-            "request_text": result.get("request_text"),
-            "full_output": output,
-            "model_name": self.generator.model_name,
-        })
-
+            prompt += "\nThis is the final cycle. Curate the best available evidence and select decide."
+        validation_errors = []
+        for attempt in range(3):
+            output, messages = self.generator.generate("", messages=[
+                {"role": "system", "content": "Curate the evidence for a separate final reasoner. Decide whether the perception agent should collect anything else."},
+                {"role": "user", "content": prompt}])
+            try:
+                result = self._parse_decision(output)
+                if set(result["keep_keys"]) - valid_keys:
+                    raise ValueError("Unknown top-level keys: " + json.dumps(sorted(set(result["keep_keys"]) - valid_keys)) + ". Select only from: " + json.dumps(sorted(valid_keys)) + ". Nested fields must be selected using their existing top-level parent.")
+                if result["type"] == "request" and not force_decide and result["request_text"].strip() in [r.strip() for r in previous_requests]:
+                    raise ValueError("This request was already executed. Choose a different justified operation or decide from the available evidence.")
+                if force_decide:
+                    result["type"] = "decide"
+                break
+            except (ValueError, json.JSONDecodeError) as exc:
+                validation_errors.append({"attempt": attempt + 1, "error": str(exc), "output": output})
+                if attempt == 2:
+                    result = {"type": "decide", "answer": None, "keep_keys": sorted(valid_keys),
+                              "request_text": "", "curated_set": "", "curation_failed": True}
+                    break
+                prompt += f"\nInvalid decision: {exc}. Return the specified JSON with existing keys only."
+        result.update(full_output=output, messages=messages, iteration=iteration, validation_errors=validation_errors)
+        self.analyses.append({"question_id": question_data["id"], "iteration": iteration,
+                              "decision_type": result["type"], "keep_keys": result["keep_keys"],
+                              "request_text": result["request_text"], "full_output": output,
+                              "model_name": self.generator.model_name, "geometry_audit": geometry_audit,
+                              "validation_errors": validation_errors, "curation_failed": result.get("curation_failed", False)})
         return result
 
     def _parse_decision(self, output):
-        """Parse the reasoning agent's output to determine decision type.
+        match = re.search(r"<decision>(.*?)</decision>", output, re.DOTALL | re.IGNORECASE)
+        if not match:
+            raise ValueError("Missing decision JSON")
+        data = json.loads(match.group(1))
+        action = data.get("action")
+        keys = data.get("keep_keys")
+        request = data.get("request", "")
+        if isinstance(request, (dict, list)) and request:
+            request = json.dumps(request, ensure_ascii=False, sort_keys=True)
+        if action not in ("request", "decide") or not isinstance(keys, list) or any(not isinstance(k, str) for k in keys):
+            raise ValueError("Invalid action or keep_keys")
+        if action == "request" and (not isinstance(request, str) or not request.strip()):
+            raise ValueError("Request must identify missing information")
+        return {"type": action, "answer": None, "keep_keys": keys,
+                "request_text": request, "curated_set": ""}
 
-        Returns:
-            dict with "type" ("decide" or "request"), "answer", "request_text", "curated_set"
-        """
-        result = {
-            "type": None,
-            "answer": None,
-            "request_text": None,
-            "curated_set": "",
-        }
-
-        # Extract curated set if present
-        curated_match = re.search(r"CURATED SET:(.*?)(?:DECISION:|$)", output, re.DOTALL | re.IGNORECASE)
-        if curated_match:
-            result["curated_set"] = curated_match.group(1).strip()
-
-        # Check for <Decide> tag
-        decide_match = re.search(r"<Decide>(.*?)</Decide>", output, re.DOTALL)
-        if decide_match:
-            result["type"] = "decide"
-            decide_content = decide_match.group(1)
-            # Extract answer from within Decide block
-            answer_match = re.search(r"<answer>\s*([ABCD])\s*</answer>", decide_content, re.IGNORECASE)
-            if answer_match:
-                result["answer"] = answer_match.group(1).upper()
-            return result
-
-        # Check for <Request> tag
-        request_match = re.search(r"<Request>(.*?)</Request>", output, re.DOTALL)
-        if request_match:
-            result["type"] = "request"
-            result["request_text"] = request_match.group(1).strip()
-            return result
-
-        # Fallback: try to find any answer tag (no explicit Decide/Request)
-        answer_match = re.search(r"<answer>\s*([ABCD])\s*</answer>", output, re.IGNORECASE)
-        if answer_match:
-            result["type"] = "decide"
-            result["answer"] = answer_match.group(1).upper()
-            return result
-
-        # Fallback: look for FINAL ANSWER pattern
-        final_match = re.search(r"FINAL ANSWER:\s*([ABCD])", output, re.IGNORECASE)
-        if final_match:
-            result["type"] = "decide"
-            result["answer"] = final_match.group(1).upper()
-            return result
-
-        # Fallback: look for standalone letter answer patterns like "Answer: A" or "the answer is B"
-        standalone_match = re.search(r"(?:answer|choice|option)\s*(?:is|:)\s*([ABCD])\b", output, re.IGNORECASE)
-        if standalone_match:
-            result["type"] = "decide"
-            result["answer"] = standalone_match.group(1).upper()
-            return result
-
-        # Last resort: find any isolated A/B/C/D near the end of output
-        last_letter = re.findall(r"\b([ABCD])\b", output[-200:])
-        if last_letter:
-            result["type"] = "decide"
-            result["answer"] = last_letter[-1].upper()
-            return result
-
-        # Default to decide with no answer (will trigger forced decision in the loop)
-        result["type"] = "decide"
-        return result
+    def answer_curated(self, question_data, information_set):
+        prompt = FINAL_REASONING_PROMPT.format(question=question_data["question"],
+                                                information_set=self._format_data_dict(information_set))
+        for attempt in range(3):
+            structured = attempt > 0 and self.generator.model_name.startswith(("gpt-6-luna", "gpt-4o", "gemini-"))
+            if structured:
+                schema = {"type": "json_schema", "json_schema": {"name": "spatial_answer", "strict": True,
+                          "schema": {"type": "object", "properties": {"reasoning": {"type": "string"},
+                                     "answer": {"type": "string", "enum": ["A", "B", "C", "D"]}},
+                                     "required": ["reasoning", "answer"], "additionalProperties": False}}}
+                retry_prompt = prompt.replace("End with exactly <answer>X</answer>, where X is one of A, B, C, or D.",
+                    "Return JSON with reasoning and answer. State any limitations in reasoning and select the best supported available option for answer: A, B, C or D.")
+                output, messages = self.generator.generate(retry_prompt, response_format=schema)
+                try:
+                    parsed = json.loads(output)
+                    candidate = parsed.get("answer") if isinstance(parsed, dict) else None
+                    answer = candidate if candidate in ("A", "B", "C", "D") and isinstance(parsed.get("reasoning"), str) else None
+                except (ValueError, TypeError):
+                    answer = None
+            else:
+                output, messages = self.generator.generate(prompt)
+                answer = self._extract_final_answer(output)
+            self.analyses.append({"question_id": question_data["id"], "decision_type": "final_answer",
+                                  "answer": answer, "full_output": output,
+                                  "model_name": self.generator.model_name,
+                                  "structured_output": structured,
+                                  "information_set": information_set})
+            if answer:
+                return answer, output
+        return None, output
 
     def __call__(self, question_data, program_code, tools_definitions, analysis_data, prompt, retry_count=0):
         """Non-iterative analysis (backward-compatible single-pass mode)."""
@@ -440,23 +486,7 @@ Output format: <Decide>...reasoning...<answer>X</answer></Decide>"""
         return final_answer, output
 
     def _format_data_dict(self, data_dict):
-        """Convert the analysis data dictionary to a readable string format."""
-        if not isinstance(data_dict, dict):
-            return str(data_dict)
-
-        formatted_str = ""
-        for key, value in data_dict.items():
-            formatted_str += f"{key}:\n"
-            if isinstance(value, dict):
-                for sub_key, sub_value in value.items():
-                    formatted_str += f"  {sub_key}: {sub_value}\n"
-            elif isinstance(value, list):
-                formatted_str += f"  {value}\n"
-            else:
-                formatted_str += f"  {value}\n"
-            formatted_str += "\n"
-
-        return formatted_str
+        return json.dumps(data_dict, indent=2, default=str)
 
     def _extract_final_answer(self, output):
         """Extract the final answer (A, B, C, or D) from the analysis output."""

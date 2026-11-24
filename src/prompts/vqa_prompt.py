@@ -33,11 +33,13 @@ Question: {question}"""
 FIND_OBJ_PROMPT_MMSI = """
 You will be shown a series of images.
 For each of the following objects, please identify the image ID where the object appears most clearly and completely, with minimal obstruction.
-The objects to find are:
+The objects to find are given as a JSON array of strings. Each complete string is one object description; commas inside a string do not separate objects:
 {object_prompts}
 
 The available image IDs are: {image_ids}.
 If the object is not in any of the images, exclude it from the answer.
+Use the zero-based Image IDs attached to the images. Preserve each requested object description exactly as the output key, and return an integer image ID from the available list. Do not add unrequested objects or infer presence from what a room would normally contain.
+For floor or ground floor, identify the visible walkable ground surface, not a building storey. Prefer a broad unobstructed floor patch; a wall, door, vertical trim or thin uncertain dark strip is not a floor observation. Exclude the object when no actual floor surface is visible.
 Your answer must be a JSON dictionary where keys are the object descriptions and values are the corresponding image IDs. The dictionary must be wrapped in <answer> tags.
 For example:
 <answer>

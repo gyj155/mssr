@@ -1,4 +1,5 @@
 import os
+import ast
 import re
 import signal
 import sys
@@ -6,6 +7,8 @@ import csv
 from typing import Literal, List, Dict, Any, Union
 import io
 import base64
+import copy
+import tokenize
 
 module_path = os.path.abspath(os.path.join(".."))
 if module_path not in sys.path:
@@ -17,8 +20,11 @@ import json
 import linecache
 import runpy
 import traceback
+import time
 from engine.engine_utils import (
+    DEFAULT_MODEL,
     Generator,
+    ModelRequestError,
     get_methods_from_json,
     TimeoutException,
     timeout_handler,
@@ -35,14 +41,19 @@ class Engine:
         results_folder_path="",
         models_path="",
         dataset="mmsi-bench",
-        vqa_model="gemini-3.1-flash-lite-preview",
-        module_list=None
+        vqa_model=DEFAULT_MODEL,
+        module_list=None,
+        sog_model=DEFAULT_MODEL,
+        main_model=DEFAULT_MODEL,
     ):
         self.api_json = api_json
         self.results_folder_path = results_folder_path
         print("Initializing modules")
         if module_list is None:
-            self.modules_list = ModulesList(models_path=models_path, dataset=dataset, vqa_model=vqa_model)
+            self.modules_list = ModulesList(
+                models_path=models_path, dataset=dataset, vqa_model=vqa_model,
+                sog_model=sog_model, main_model=main_model,
+            )
         else:
             self.modules_list = module_list
         if api_json:
@@ -298,10 +309,22 @@ class Engine:
         messages.append(
             {
                 "role": "user",
-                "content": f"\n There was an error in running the code: {error}. Try again and include the program between <program></program>",
+                "content": f"Execution failed: {error}\nRuntime variable types: {json.dumps(getattr(self, '_last_execution_context', {}))}\nCorrect the root cause throughout the program. Preserve valid measurements and record unavailable dependencies instead of inventing values or swallowing exceptions. Return the complete corrected program inside <program></program>.",
             }
         )
-        generator = Generator(program_data["model_name"])
+        retained = self._describe_namespace({"analysis_data": self.namespace.get("analysis_data", {})})
+        messages[-1]["content"] += "\nRetained evidence before this attempt: " + json.dumps(retained) + "\nDo not clear analysis_data before reading its retained measurements. Use separately retained computational variables when an evidence key was pruned."
+        restart = self._describe_namespace(self.namespace)
+        failure = getattr(self, "_last_execution_context", {})
+        rebound = {key: {"retained_at_restart": restart[key], "at_failure": detail}
+                   for key, detail in failure.get("failing_expressions", {}).items()
+                   if key in restart and restart[key].get("type") == "ndarray" and detail.get("type") in ("dict", "NoneType")}
+        if rebound:
+            messages[-1]["content"] += "\nThe failing program replaced a retained numerical array with a summary or missing value: " + json.dumps(rebound) + ". Use the original retained array at restart instead of assigning the evidence summary to it. A point count or shape summary cannot be used as the point cloud."
+        messages[-1]["content"] += "\nVariables created only by the failed attempt are diagnostic context, not retained state. Include their definitions again in the complete corrected program; successful repeated tool calls are cached within this round. Retained variables available at restart: " + json.dumps(restart)
+        if "No module named 'sklearn'" in error:
+            messages[-1]["content"] += "\nDo not replace unavailable clustering with a manual point-by-point loop. Surface-point clusters are not object instances. For object counts enumerate visibly distinct objects and reconcile their identities across images; record unresolved ambiguity. For plane or axis fitting use the existing tools or NumPy linear algebra."
+        generator = Generator(program_data["model_name"], temperature=0.7)
         output, messages = generator.generate(None, messages)
         output = self.remove_substring(output, "```python")
         output = self.remove_substring(output, "```")
@@ -525,32 +548,81 @@ with open("{self.result_file}", "w+") as result_file:
 
 
     def _trace_execution(self, frame, event, arg):
+        if frame.f_code.co_filename != self.program_executable_path:
+            return None
         if event == "line":
-            filename = frame.f_globals.get("__file__", None)
-            if filename and os.path.basename(filename) == os.path.basename(
-                self.program_executable_path
-            ):
-                lineno = frame.f_lineno
-                line = linecache.getline(filename, lineno).strip()
-                if lineno > self.namespace_line:
-                    return self._trace_execution
-                if "import math" in line:
-                    return self._trace_execution
-                if "import json" in line:
-                    self.namespace_line = lineno
-                    return self._trace_execution
-                # Get function name if we're inside one
-                function_name = frame.f_code.co_name
-                trace_line = f"<p>{lineno}: "
-                if function_name and function_name != "<module>":
-                    trace_line += f"[In method {function_name}] "
-                trace_line += f"<code>{line}</code></p>\n"
-                with open(self.trace_file_path, "a+") as f:
-                    f.write(trace_line)
-
+            lineno = frame.f_lineno
+            key = f"{frame.f_code.co_name}:{lineno}"
+            count = self._trace_line_counts.get(key, 0) + 1
+            self._trace_line_counts[key] = count
+            if count <= 3:
+                line = linecache.getline(self.program_executable_path, lineno).strip()
+                with open(self.trace_file_path, "a+") as handle:
+                    handle.write(f"<p>{lineno}: [{frame.f_code.co_name}] <code>{line}</code></p>\n")
         return self._trace_execution
 
+    def _describe_namespace(self, values):
+        excluded = {"analysis_data_to_save", "serializable_data", "result_to_save", "result_file_handle"}
+
+        def key_label(key):
+            return key if isinstance(key, (str, int, float, bool)) or key is None else repr(key)
+
+        def describe(value, depth=0):
+            detail = {"type": type(value).__name__}
+            if isinstance(getattr(value, "shape", None), (tuple, list)):
+                detail["shape"] = list(value.shape)
+            elif isinstance(value, dict):
+                detail["keys"] = [key_label(key) for key in list(value)[:30]]
+                detail["key_types"] = sorted({type(key).__name__ for key in list(value)[:30]})
+                if depth < 2:
+                    detail["fields"] = [{"key": key_label(key), "key_type": type(key).__name__,
+                                         **describe(item, depth + 1)}
+                                        for key, item in list(value.items())[:8]]
+            elif isinstance(value, (list, tuple)):
+                detail["length"] = len(value)
+                detail["item_types"] = sorted({type(item).__name__ for item in value[:3]})
+                if depth < 2:
+                    detail["items"] = [describe(item, depth + 1) for item in value[:3]]
+            return detail
+
+        return {key: describe(value) for key, value in list(values.items())
+                if not key.startswith("_") and key not in excluded
+                and not callable(value) and type(value).__name__ != "module"}
+
+    def _describe_failed_expressions(self, frame, lineno):
+        values = {**frame.f_globals, **frame.f_locals}
+
+        def resolve(node):
+            if isinstance(node, ast.Name):
+                return values[node.id]
+            if isinstance(node, ast.Subscript):
+                container = resolve(node.value)
+                if type(container) not in (dict, list, tuple):
+                    raise ValueError("Unsupported container")
+                return container[ast.literal_eval(node.slice)]
+            raise ValueError("Unsupported expression")
+
+        try:
+            tree = ast.parse("".join(linecache.getlines(frame.f_code.co_filename)))
+        except SyntaxError:
+            return {}
+        samples = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Name, ast.Subscript)) and node.lineno <= lineno <= node.end_lineno:
+                try:
+                    samples[ast.unparse(node)] = resolve(node)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                if len(samples) >= 12:
+                    break
+        return self._describe_namespace(samples)
+
     def _execute_file(self):
+        self._last_exec_namespace = None
+        self._last_execution_exception = None
+        self._last_execution_context = {}
+        self._execution_observations = []
+        self._execution_localizations = []
         self.tracing_started = False
         self.namespace_line = sys.maxsize
 
@@ -559,39 +631,141 @@ with open("{self.result_file}", "w+") as result_file:
         
         # Keep a reference to the original trace function
         original_trace = sys.gettrace()
-        if original_trace is None:
-            original_trace = self._trace_execution
-
-        def trace_wrapper(frame, event, arg):
-            # Only trace lines from the main executable script
-            if frame.f_code.co_filename == self.program_executable_path:
-                sys.settrace(original_trace)
-                return original_trace(frame, event, arg)
-            # For any other file, do not trace, but keep the tracer active to regain control
-            return trace_wrapper
-
-        sys.settrace(trace_wrapper)
+        self._trace_line_counts = {}
+        sys.settrace(self._trace_execution)
 
         signal.signal(signal.SIGALRM, timeout_handler)
         try:
             signal.alarm(200)
-            exec_ns = runpy.run_path(self.program_executable_path, init_globals=self.namespace)
+            initial = dict(self.namespace)
+            initial["analysis_data"] = copy.deepcopy(initial.get("analysis_data", {}))
+            import hashlib
+            import pickle
+            if not hasattr(self, "_tool_call_cache"):
+                self._tool_call_cache = {}
+
+            def cached_tool(name, tool):
+                def call(*args, **kwargs):
+                    cache = self._tool_call_cache
+                    try:
+                        key = hashlib.sha256(pickle.dumps((name, args, sorted(kwargs.items())), protocol=5)).digest()
+                    except (TypeError, ValueError, pickle.PickleError):
+                        key = None
+                    if key is not None and key in cache:
+                        with open(self.trace_file_path, "a") as handle:
+                            handle.write(f"<p>Reused successful {name} result from an earlier attempt in this PA round.</p>")
+                        result = copy.deepcopy(cache[key])
+                    else:
+                        result = tool(*args, **kwargs)
+                        if key is not None and result is not None and not (isinstance(result, (dict, list, tuple)) and not result):
+                            if len(cache) >= 32:
+                                cache.pop(next(iter(cache)))
+                            cache[key] = copy.deepcopy(result)
+                    self._record_localization(name, args, kwargs, result)
+                    return result
+                return call
+
+            for name in ("find_obj", "inspect_images", "get_object_3d_position", "get_object_point_cloud", "situated_orientation_grounding"):
+                if callable(initial.get(name)):
+                    initial[name] = cached_tool(name, initial[name])
+            inspect_tool = initial.get("inspect_images")
+
+            def inspect_and_record(*args, **kwargs):
+                result = inspect_tool(*args, **kwargs)
+                request = kwargs.get("request", args[1] if len(args) > 1 else "")
+                self._execution_observations.append({"request": request, **copy.deepcopy(result)})
+                return result
+
+            def export_evidence(data):
+                for observation in self._execution_observations:
+                    index = 1
+                    while f"visual_inspection_{index}" in data:
+                        index += 1
+                    data[f"visual_inspection_{index}"] = observation
+                if self._execution_localizations:
+                    index = 1
+                    while f"localization_evidence_{index}" in data:
+                        index += 1
+                    data[f"localization_evidence_{index}"] = copy.deepcopy(self._execution_localizations)
+                return self._compact_evidence(data)
+
+            if callable(inspect_tool):
+                initial["inspect_images"] = inspect_and_record
+            initial["_mssr_compact_evidence"] = export_evidence
+            exec_ns = runpy.run_path(self.program_executable_path, init_globals=initial)
             signal.alarm(0)
             self._last_exec_namespace = exec_ns
-        except TimeoutException as e:
-            return e
-        except Exception:
+        except Exception as exc:
+            self._last_execution_exception = exc
+            if getattr(exc, "quota_exhausted", False):
+                raise
+            tb = exc.__traceback__
+            while tb is not None:
+                if tb.tb_frame.f_code.co_filename == self.program_executable_path:
+                    values = tb.tb_frame.f_globals
+                    self._last_execution_context = self._describe_namespace({**values, **tb.tb_frame.f_locals})
+                    self._last_execution_context["failing_expressions"] = self._describe_failed_expressions(tb.tb_frame, tb.tb_lineno)
+                    if values.get("_mssr_geometry_ready"):
+                        for key in ("extrinsics", "intrinsics", "depth_maps", "world_points", "ground_info", "ground_normal", "ground_centroid", "_mssr_geometry_ready"):
+                            self.namespace[key] = values[key]
+                tb = tb.tb_next
             return traceback.format_exc()
         finally:
-            sys.settrace(None)
+            signal.alarm(0)
+            sys.settrace(original_trace)
         return
+
+    def _record_localization(self, name, args, kwargs, result):
+        def argument(index, key):
+            return kwargs.get(key, args[index] if len(args) > index else None)
+
+        if name == "find_obj":
+            original = self.namespace.get("images", [])
+            supplied = argument(0, "images")
+            if not isinstance(supplied, (list, tuple)) or not isinstance(result, dict):
+                return
+            indices = [next((i for i, image in enumerate(original) if image is selected), None) for selected in supplied]
+            selections = {description: indices[index] for description, index in result.items()
+                          if type(index) is int and 0 <= index < len(indices) and indices[index] is not None}
+            if not hasattr(self, "_object_view_selections"):
+                self._object_view_selections = {}
+            self._object_view_selections.update(selections)
+            self._execution_localizations.append({"tool": name, "selected_original_image_indices": selections})
+        elif name in ("get_object_3d_position", "get_object_point_cloud"):
+            description = argument(5, "object_description")
+            image_id = argument(4, "image_id")
+            record = {"tool": name, "object_description": description, "image_index": image_id,
+                      "figure_number": int(image_id) + 1 if hasattr(image_id, "__index__") else None,
+                      "localized": result is not None}
+            modules = getattr(getattr(self, "modules_list", None), "modules_dict", {})
+            locator = modules.get("loc") if isinstance(modules, dict) else None
+            verification = getattr(locator, "_last_verification", None)
+            if result is None and isinstance(verification, dict) and verification.get("image") is argument(0, "image") and verification.get("object_description") == description:
+                record["visibility"] = verification["visibility"]
+                record["visual_evidence"] = verification["reason"]
+                if verification["visibility"] == "reflection":
+                    record["unavailable_reason"] = "Only a reflected instance was verified. Its reconstructed image points are not a measured physical object location. Obtain a direct view or reason from explicit mirror geometry and visual observations."
+            selections = getattr(self, "_object_view_selections", {})
+            if description in selections:
+                record["find_obj_selected_image_index"] = selections[description]
+                if selections[description] != image_id:
+                    record["view_check"] = "Localization used a different view from find_obj. Verify the same named instance is visible there; a reference camera is not automatically a target localization view. Distinct views are required for per-frame motion measurements."
+            self._execution_localizations.append(record)
+        elif name == "situated_orientation_grounding":
+            record = {"tool": name, "orientation_description": argument(7, "orientation_description"),
+                      "requested_image_index": argument(8, "image_id"), "grounded": result is not None}
+            if isinstance(result, dict):
+                record["measurement"] = self._compact_evidence(result)
+            self._execution_localizations.append(record)
 
     def _capture_snapshot(self):
         """Merge the last execution namespace into self.namespace for state preservation."""
         if not hasattr(self, '_last_exec_namespace') or self._last_exec_namespace is None:
             return
         EXCLUDE = {'__builtins__', '__name__', '__doc__', '__loader__',
-                    '__spec__', '__package__', '__cached__', '__file__'}
+                    '__spec__', '__package__', '__cached__', '__file__',
+                    'inspect_images', '_mssr_compact_evidence', 'find_obj',
+                    'get_object_3d_position', 'get_object_point_cloud', 'situated_orientation_grounding'}
         for k, v in self._last_exec_namespace.items():
             if k not in EXCLUDE and not k.startswith('__'):
                 self.namespace[k] = v
@@ -614,11 +788,124 @@ with open("{self.result_file}", "w+") as result_file:
             'predicted_answer': combined_result['final_answer'],
             'is_correct': combined_result['is_correct'],
             'question_type': combined_result['question_type'],
-            'execution_successful': combined_result['success']
+            'execution_successful': combined_result['data_collection_result']['execution_successful'],
+            'answer_generated': combined_result['final_answer'] is not None,
+            'execution_errors': combined_result.get('execution_errors', []),
         }
 
         with open(question_result_file, "w") as f:
             json.dump(simplified_result, f, indent=2)
+
+    def _normalize_evidence_writes(self, code):
+        changes = []
+        retained = getattr(self, "namespace", {})
+        geometry_names = {name for name in ("ground_normal", "ground_centroid", "ground_info", "extrinsics", "intrinsics", "depth_maps", "world_points") if name in retained}
+        try:
+            parsed = ast.parse(code)
+        except SyntaxError:
+            return code, changes
+        write_nodes = set()
+        for node in ast.walk(parsed):
+            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else []
+            for target in targets:
+                write_nodes.update(id(child) for child in ast.walk(target))
+        class NormalizeWrites(ast.NodeTransformer):
+            def visit_ImportFrom(self, node):
+                if node.level or node.module != "tools" or not all(callable(retained.get(alias.name)) for alias in node.names):
+                    return node
+                replacements = [ast.copy_location(ast.Assign(targets=[ast.Name(id=alias.asname, ctx=ast.Store())],
+                                                              value=ast.Name(id=alias.name, ctx=ast.Load())), node)
+                                for alias in node.names if alias.asname and alias.asname != alias.name]
+                changes.append({"line": node.lineno, "target": ast.unparse(node),
+                                "operation": "use preloaded tool callables instead of importing a nonexistent tools module"})
+                return replacements or ast.copy_location(ast.Pass(), node)
+
+            def visit_Subscript(self, node):
+                self.generic_visit(node)
+                if id(node) in write_nodes or not isinstance(node.ctx, ast.Load) or not isinstance(node.value, ast.Name) or node.value.id != "analysis_data":
+                    return node
+                if not isinstance(node.slice, ast.Constant) or node.slice.value not in geometry_names:
+                    return node
+                name = node.slice.value
+                changes.append({"line": node.lineno, "target": ast.unparse(node), "operation": "reuse retained geometry variable when absent from curated evidence"})
+                return ast.copy_location(ast.IfExp(test=ast.Compare(left=ast.Constant(name), ops=[ast.In()], comparators=[ast.Name(id="analysis_data", ctx=ast.Load())]),
+                                                   body=node, orelse=ast.Name(id=name, ctx=ast.Load())), node)
+
+            def visit_Call(self, node):
+                self.generic_visit(node)
+                if not isinstance(node.func, ast.Attribute) or node.func.attr not in ("update", "setdefault"):
+                    return node
+                target = node.func.value
+                path = []
+                while isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                    path.append(target.slice)
+                    target = target.value
+                if not isinstance(target, ast.Name) or target.id != "analysis_data" or not path:
+                    return node
+                original = ast.unparse(node.func.value)
+                base = ast.Name(id="analysis_data", ctx=ast.Load())
+                for key in reversed(path):
+                    base = ast.Call(func=ast.Attribute(value=base, attr="setdefault", ctx=ast.Load()),
+                                    args=[key, ast.Dict(keys=[], values=[])], keywords=[])
+                node.func.value = base
+                changes.append({"line": node.lineno, "target": original, "operation": "create missing evidence groups before update"})
+                return node
+
+            def visit_Assign(self, node):
+                self.generic_visit(node)
+                for index, target in enumerate(node.targets):
+                    original = target
+                    path = []
+                    while isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                        path.append(target.slice)
+                        target = target.value
+                    if not isinstance(target, ast.Name) or target.id != "analysis_data" or len(path) < 2:
+                        continue
+                    path.reverse()
+                    base = ast.Name(id="analysis_data", ctx=ast.Load())
+                    for key in path[:-1]:
+                        base = ast.Call(func=ast.Attribute(value=base, attr="setdefault", ctx=ast.Load()),
+                                        args=[key, ast.Dict(keys=[], values=[])], keywords=[])
+                    node.targets[index] = ast.Subscript(value=base, slice=path[-1], ctx=ast.Store())
+                    changes.append({"line": node.lineno, "target": ast.unparse(original), "operation": "create missing evidence groups before write"})
+                return node
+        try:
+            tree = NormalizeWrites().visit(parsed)
+        except SyntaxError:
+            return code, changes
+        return (ast.unparse(ast.fix_missing_locations(tree)), changes) if changes else (code, changes)
+
+    def _compact_evidence(self, data):
+        def omitted(value):
+            return {"status": "RAW_DATA_OMITTED", "type": type(value).__name__,
+                    "element_count": len(value) if hasattr(value, "__len__") else None,
+                    "reason": "Raw data exceeds the reasoning context budget. Ask PA to compute the required relationship from its retained computational variables; this summary is not a measurement or an object count."}
+        def compact(value):
+            if isinstance(value, dict):
+                if len(value) > 128:
+                    return omitted(value)
+                primitive_keys = all(isinstance(key, (str, int, float, bool)) or key is None for key in value)
+                encoded_keys = [key if isinstance(key, str) else json.dumps(key) for key in value] if primitive_keys else []
+                if not primitive_keys or len(set(encoded_keys)) != len(value):
+                    return {"mapping_entries": [{"key": compact(key), "key_type": type(key).__name__,
+                                                 "value": compact(item)} for key, item in value.items()]}
+                return {key: compact(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                if len(value) > 128:
+                    return omitted(value)
+                return [compact(item) for item in value]
+            if isinstance(value, str) and len(value) > 8000:
+                return omitted(value)
+            if hasattr(value, "tolist"):
+                return compact(value.tolist())
+            return value
+        result = compact(data)
+        sizes = {key: len(json.dumps(value, default=str)) for key, value in result.items()}
+        for key in sorted(sizes, key=sizes.get, reverse=True):
+            if len(json.dumps(result, default=str)) <= 60000:
+                break
+            result[key] = omitted(data[key])
+        return result
 
     def execute_iterative_pipeline(
         self, question, program_agent, analysis_agent, images_folder_path,
@@ -641,14 +928,13 @@ with open("{self.result_file}", "w+") as result_file:
         Returns:
             dict with combined results
         """
-        from prompts.modules import MODULES_SIGNATURES_MMSI
+        from prompts.modules import PERCEPTION_CAPABILITIES
         from prompts.data_collection_prompt import (
             DATA_COLLECTION_PROMPT_INITIAL,
             DATA_COLLECTION_PROMPT_TARGETED,
         )
 
         os.makedirs(question_results_path, exist_ok=True)
-        tools_definitions = MODULES_SIGNATURES_MMSI
 
         # Preprocess images once
         images = self._preprocess_images_for_consistency(
@@ -657,118 +943,83 @@ with open("{self.result_file}", "w+") as result_file:
         self.namespace.update({"images": images})
 
         analysis_data = {}
+        native_analysis_data = {}
         all_program_codes = []
         iteration_log = []
         final_answer = None
+        execution_successful = False
+        start_time = time.monotonic()
+        request_text = ""
+        error_info = None
+        self.namespace["analysis_data"] = {}
+        self._last_exec_namespace = None
+        self.execution_errors = []
+        self.program_normalizations = []
+        self._object_view_selections = {}
+        self.namespace.pop("_mssr_geometry_ready", None)
 
         for iteration in range(max_iterations):
-            print(f"\n--- Iteration {iteration + 1}/{max_iterations} ---")
             iter_results_path = os.path.join(question_results_path, f"iteration_{iteration}")
             os.makedirs(iter_results_path, exist_ok=True)
-
-            # === Perception Agent (PA) phase ===
+            print(f"PA-RA cycle {iteration + 1}/{max_iterations}")
             if iteration == 0:
-                # First iteration: broad data collection
-                print(f"[PA] Generating initial broad data collection program...")
-                program, output = program_agent(
-                    question, DATA_COLLECTION_PROMPT_INITIAL,
-                    images_folder_path=images_folder_path
-                )
+                program, output = program_agent(question, DATA_COLLECTION_PROMPT_INITIAL,
+                                                images_folder_path=images_folder_path)
             else:
-                # Subsequent iterations: targeted collection based on RA request
-                request_text = iteration_log[-1]["request_text"]
-                info_set_text = analysis_agent._format_data_dict(analysis_data)
-                print(f"[PA] Generating targeted program for request: {request_text[:100]}...")
+                runtime_request = request_text + "\n\nRetained Python variables (types, shapes and available keys; not measurement values):\n" + json.dumps(self._describe_namespace(self.namespace), default=str)
                 program, output = program_agent.generate_targeted(
-                    question, DATA_COLLECTION_PROMPT_TARGETED,
-                    request_text, info_set_text,
-                    images_folder_path=images_folder_path
-                )
-
-            # Execute the PA's program
+                    question, DATA_COLLECTION_PROMPT_TARGETED, runtime_request,
+                    analysis_agent._format_data_dict(analysis_data), images_folder_path=images_folder_path)
+            generation = program_agent.programs[-1] if program_agent.programs else {}
+            with open(os.path.join(iter_results_path, "pa_generation.json"), "w") as handle:
+                json.dump({"output": output, "programs": program,
+                           "generation_attempts": generation.get("generation_attempts", []),
+                           "model_name": generation.get("model_name")}, handle, indent=2)
             program_code = program[0] if program else ""
-            all_program_codes.append(program_code)
-
             if not program_code:
-                print(f"[PA] No program generated at iteration {iteration}")
-                iteration_log.append({
-                    "iteration": iteration, "pa_error": "No program generated",
-                    "type": "error",
-                })
-                continue
-
-            # Build and execute program
-            exec_result = self._execute_pa_program(
-                program_code, question, images_folder_path,
-                iter_results_path, iteration,
-                program_data=program_agent.programs[-1],
-            )
-
-            if not exec_result["execution_successful"]:
-                print(f"[PA] Execution failed: {exec_result.get('error_info', 'unknown')}")
-                iteration_log.append({
-                    "iteration": iteration, "pa_error": exec_result.get("error_info"),
-                    "type": "error",
-                })
-                continue
-
-            # Capture namespace snapshot for next iteration
-            self._capture_snapshot()
-
-            # Merge new data into the cumulative analysis_data
-            new_data = exec_result.get("analysis_data", {})
-            analysis_data.update(new_data)
-            print(f"[PA] Collected {len(new_data)} new items. Total items: {len(analysis_data)}")
-
-            # === Reasoning Agent (RA) phase ===
-            info_set_text = analysis_agent._format_data_dict(analysis_data)
-            combined_code = "\n\n# ---\n\n".join(all_program_codes)
-
-            is_last_iteration = (iteration == max_iterations - 1)
-            print(f"[RA] Curating information set ({len(analysis_data)} items)...{' [LAST ITER]' if is_last_iteration else ''}")
-            ra_result = analysis_agent.curate_and_decide(
-                question, combined_code, tools_definitions, info_set_text,
-                iteration=iteration, force_decide=is_last_iteration,
-            )
-
-            iter_entry = {
-                "iteration": iteration,
-                "type": ra_result["type"],
-                "answer": ra_result.get("answer"),
-                "request_text": ra_result.get("request_text"),
-                "num_items_before": len(analysis_data),
-                "curated_set": ra_result.get("curated_set", ""),
-            }
-            iteration_log.append(iter_entry)
-
-            # Save iteration results
-            self._save_iteration_results(iter_results_path, iteration, exec_result, ra_result, analysis_data)
-
-            if ra_result["type"] == "decide":
-                final_answer = ra_result.get("answer")
-                if final_answer:
-                    print(f"[RA] Decision made at iteration {iteration + 1}: {final_answer}")
-                else:
-                    print(f"[RA] Decided but no valid answer extracted at iteration {iteration + 1}")
+                execution_successful = False
+                error_info = "No program generated"
+                iteration_log.append({"iteration": iteration, "type": "error", "pa_error": error_info})
                 break
-            else:
-                print(f"[RA] Requesting more data: {ra_result['request_text'][:100]}...")
-
-        # If max iterations reached without decision, force a decision
-        if final_answer is None and iteration_log:
-            print(f"[MSSR] Max iterations reached. Forcing final decision...")
-            info_set_text = analysis_agent._format_data_dict(analysis_data)
-            combined_code = "\n\n# ---\n\n".join(all_program_codes)
-            forced_result = analysis_agent.curate_and_decide(
-                question, combined_code, tools_definitions, info_set_text,
-                iteration=max_iterations, force_decide=True,
-            )
-            final_answer = forced_result.get("answer")
-            iteration_log.append({
-                "iteration": max_iterations,
-                "type": "forced_decide",
-                "answer": final_answer,
-            })
+            exec_result = self._execute_pa_program(program_code, question, images_folder_path,
+                                                   iter_results_path, iteration,
+                                                   program_data=program_agent.programs[-1])
+            execution_successful = exec_result["execution_successful"]
+            if not execution_successful:
+                error_info = exec_result.get("error_info")
+                iteration_log.append({"iteration": iteration, "type": "error", "pa_error": error_info})
+                break
+            self._capture_snapshot()
+            executed_code = exec_result["program_code"]
+            all_program_codes.append(executed_code)
+            program_agent.programs[-1]["executed_code"] = executed_code
+            executed_data = (self._last_exec_namespace or {}).get("analysis_data", exec_result.get("analysis_data", {}))
+            native_analysis_data.update(executed_data)
+            analysis_data = self._compact_evidence(native_analysis_data)
+            before = dict(analysis_data)
+            ra_result = analysis_agent.curate_and_decide(
+                question, "\n\n".join(all_program_codes), PERCEPTION_CAPABILITIES,
+                analysis_agent._format_data_dict(analysis_data), iteration=iteration,
+                force_decide=iteration == max_iterations - 1)
+            analysis_data = {k: before[k] for k in ra_result["keep_keys"]}
+            native_analysis_data = {k: native_analysis_data[k] for k in ra_result["keep_keys"]}
+            self.namespace["analysis_data"] = dict(native_analysis_data)
+            ra_result["curated_set"] = analysis_agent._format_data_dict(analysis_data)
+            iteration_log.append({"iteration": iteration, "type": ra_result["type"],
+                                  "answer": None, "request_text": ra_result["request_text"],
+                                  "num_items_before": len(before), "num_items_after": len(analysis_data),
+                                  "keep_keys": ra_result["keep_keys"],
+                                  "validation_errors": ra_result.get("validation_errors", []),
+                                  "curation_failed": ra_result.get("curation_failed", False),
+                                  "curated_set": ra_result["curated_set"]})
+            self._save_iteration_results(iter_results_path, iteration, exec_result, ra_result, analysis_data)
+            if ra_result["type"] == "decide":
+                break
+            request_text = ra_result["request_text"]
+        final_answer, final_output = analysis_agent.answer_curated(question, analysis_data)
+        with open(os.path.join(question_results_path, "final_reasoning.json"), "w") as handle:
+            json.dump({"question_id": question["id"], "information_set": analysis_data,
+                       "answer": final_answer, "output": final_output}, handle, indent=2, default=str)
 
         # Calculate correctness
         is_correct = False
@@ -782,14 +1033,19 @@ with open("{self.result_file}", "w+") as result_file:
             "is_correct": is_correct,
             "ground_truth": question.get('answer', ''),
             "question_type": question.get('question_type', 'Unknown'),
-            "success": final_answer is not None,
+            "success": execution_successful and final_answer is not None,
+            "answer_generated": final_answer is not None,
+            "execution_errors": self.execution_errors,
+            "program_normalizations": self.program_normalizations,
             "iteration_log": iteration_log,
+            "num_iterations": sum(x["type"] in ("request", "decide") for x in iteration_log),
+            "elapsed_s": time.monotonic() - start_time,
             "all_program_codes": all_program_codes,
             "final_analysis_data": analysis_data,
             "data_collection_result": {
                 "analysis_data": analysis_data,
-                "execution_successful": True,
-                "error_info": None,
+                "execution_successful": execution_successful,
+                "error_info": error_info,
                 "program_code": "\n\n".join(all_program_codes),
             },
         }
@@ -809,10 +1065,24 @@ with open("{self.result_file}", "w+") as result_file:
         """
         self.modules_list.vqa_call_count = 0
         self.modules_list.find_obj_call_count = 0
+        if error_count == 0:
+            self._tool_call_cache = {}
+        try:
+            tokens = tokenize.generate_tokens(io.StringIO(program_code).readline)
+            program_code = tokenize.untokenize(token for token in tokens if token.type != tokenize.COMMENT)
+        except (tokenize.TokenError, IndentationError):
+            pass
+        program_code, normalizations = self._normalize_evidence_writes(program_code)
+        if normalizations:
+            if not hasattr(self, "program_normalizations"):
+                self.program_normalizations = []
+            self.program_normalizations.extend({"iteration": iteration, "attempt": error_count + 1, **change} for change in normalizations)
 
         self.trace_file_path = os.path.join(results_path, "trace.html")
         self.program_executable_path = os.path.join(results_path, "executable_program.py")
         self.result_file = os.path.join(results_path, "result.json")
+        if os.path.exists(self.result_file):
+            os.remove(self.result_file)
 
         # Initialize trace file
         with open(self.trace_file_path, "w+") as f:
@@ -835,14 +1105,17 @@ with open("{self.result_file}", "w+") as result_file:
             file.write("import math\n")
             file.write("import numpy as np\n")
 
-            if iteration == 0:
+            if iteration == 0 and not self.namespace.get("_mssr_geometry_ready", False):
                 # First iteration: include preprocessing
                 file.write("""
 # PREPROCESSING CODE STARTS HERE
 extrinsics, intrinsics, depth_maps, world_points = get_geo_info(images)
 ground_info = ground_plane_detection(images)
+if ground_info is None:
+    raise RuntimeError("Ground plane detection returned no valid plane")
 ground_normal = ground_info["ground_normal"]
 ground_centroid = ground_info["ground_centroid"]
+_mssr_geometry_ready = True
 
 """)
 
@@ -854,16 +1127,9 @@ ground_centroid = ground_info["ground_centroid"]
 # SAVE ANALYSIS DATA
 import json
 
-def is_serializable(obj):
-    try:
-        json.dumps(obj, default=str)
-    except (TypeError, OverflowError):
-        return False
-    return True
-
 analysis_data_to_save = globals().get('analysis_data', {{}})
 if isinstance(analysis_data_to_save, dict):
-    serializable_data = {{k: v for k, v in analysis_data_to_save.items() if is_serializable(v)}}
+    serializable_data = _mssr_compact_evidence(analysis_data_to_save)
 else:
     serializable_data = {{"error": "analysis_data is not a dictionary", "raw": str(analysis_data_to_save)}}
 
@@ -873,11 +1139,31 @@ result_to_save = {{
 }}
 
 with open("{self.result_file}", "w+") as result_file_handle:
-    json.dump(result_to_save, result_file_handle, indent=2, default=str)
+    json.dump(result_to_save, result_file_handle, indent=2, default=lambda value: value.tolist() if hasattr(value, "tolist") else str(value))
 """)
 
         # Execute
         error = self._execute_file()
+
+        attempt_record = {"attempt": error_count + 1, "iteration": iteration,
+                          "normalizations": normalizations,
+                          "trace_line_counts": getattr(self, "_trace_line_counts", {}),
+                          "program_code": program_code, "error": str(error) if error else None,
+                          "runtime_context": getattr(self, "_last_execution_context", {})}
+        with open(os.path.join(results_path, f"attempt_{error_count + 1}.json"), "w") as handle:
+            json.dump(attempt_record, handle, indent=2)
+        with open(self.trace_file_path) as source, open(os.path.join(results_path, f"trace_attempt_{error_count + 1}.html"), "w") as target:
+            target.write(source.read())
+        if error:
+            if not hasattr(self, "execution_errors"):
+                self.execution_errors = []
+            self.execution_errors.append({"iteration": iteration, "attempt": error_count + 1,
+                                          "error": str(error)})
+            from torch import OutOfMemoryError
+            if isinstance(getattr(self, "_last_execution_exception", None), OutOfMemoryError):
+                raise self._last_execution_exception
+            if isinstance(getattr(self, "_last_execution_exception", None), (ModelRequestError, TimeoutException)):
+                return {"analysis_data": {}, "execution_successful": False, "error_info": str(error)}
 
         if error and error_count < 5:
             print(f"Execution error (attempt {error_count + 1}): {error}")
@@ -886,6 +1172,9 @@ with open("{self.result_file}", "w+") as result_file_handle:
                 new_code = corrected["program"]
                 if isinstance(new_code, list):
                     new_code = new_code[0] if new_code else ""
+                if not new_code.strip():
+                    return {"analysis_data": {}, "execution_successful": False,
+                            "error_info": "Code repair returned no program"}
                 if os.path.exists(self.trace_file_path):
                     os.remove(self.trace_file_path)
                 return self._execute_pa_program(
@@ -913,6 +1202,7 @@ with open("{self.result_file}", "w+") as result_file_handle:
                 saved_result = json.load(f)
             return {
                 "analysis_data": saved_result.get("analysis_data", {}),
+                "program_code": program_code,
                 "execution_successful": saved_result.get("execution_successful", True),
                 "error_info": None,
             }

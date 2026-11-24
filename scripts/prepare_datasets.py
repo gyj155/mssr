@@ -76,14 +76,31 @@ def prepare_mmsi(output_dir):
     print(f"[MMSI] Annotations: {json_path}")
 
 
-def prepare_vsbench(output_dir):
+def select_views(paths, limit):
+    """Keep evenly spaced anchor views, then fill the widest gaps in capture order."""
+    if limit < 1:
+        raise ValueError("max_views must be positive")
+    if len(paths) <= limit:
+        return paths
+    if limit == 1:
+        return paths[:1]
+    anchors = min(limit, 4)
+    indices = [round(i * (len(paths) - 1) / (anchors - 1)) for i in range(anchors)]
+    while len(indices) < limit:
+        left, right = max(zip(indices, indices[1:]), key=lambda pair: pair[1] - pair[0])
+        indices.insert(indices.index(right), (left + right) // 2)
+    return [paths[i] for i in indices]
+
+
+def prepare_vsbench(output_dir, max_views=1):
     """Download and prepare ViewSpatial-Bench dataset."""
     from huggingface_hub import hf_hub_download
 
     vs_dir = os.path.join(output_dir, "ViewSpatial-Bench")
     os.makedirs(vs_dir, exist_ok=True)
 
-    processed_path = os.path.join(vs_dir, "ViewSpatial-Bench_processed.json")
+    suffix = "" if max_views == 1 else f"_{max_views}views"
+    processed_path = os.path.join(vs_dir, f"ViewSpatial-Bench_processed{suffix}.json")
     if os.path.exists(processed_path):
         print(f"[VS-Bench] Already prepared at {vs_dir}, skipping.")
         return
@@ -122,10 +139,8 @@ def prepare_vsbench(output_dir):
 
     processed = []
     for idx, item in enumerate(data):
-        # Strip "ViewSpatial-Bench/" prefix, keep only the first image
-        # (Scene Simulation questions have multiple images but we use only the first)
-        relative = item["image_path"][0].replace("ViewSpatial-Bench/", "./")
-        image_paths = [relative]
+        views = select_views(item["image_path"], max_views)
+        image_paths = [path.replace("ViewSpatial-Bench/", "./") for path in views]
 
         # Merge question + choices
         question_with_options = item["question"] + "\nOptions: " + item["choices"].replace("\n", ", ")
@@ -162,12 +177,16 @@ def main():
         default="dataset",
         help="Output directory (default: dataset)",
     )
+    parser.add_argument("--max-views", type=int, default=1,
+                        help="Maximum views per ViewSpatial-Bench question (default: 1)")
     args = parser.parse_args()
+    if args.max_views < 1:
+        parser.error("--max-views must be positive")
 
     if args.dataset in ("mmsi", "all"):
         prepare_mmsi(args.output_dir)
     if args.dataset in ("vsbench", "all"):
-        prepare_vsbench(args.output_dir)
+        prepare_vsbench(args.output_dir, args.max_views)
 
     print("\nAll done!")
 

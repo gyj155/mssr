@@ -257,6 +257,12 @@
             overflow: auto;
         }
 
+        #analysisContent pre {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            margin: 0.5rem 0 1.25rem;
+        }
+
         .trace-viewer {
             background: white;
             border: 1px solid #e0e0e0;
@@ -493,7 +499,8 @@
                 </div>
 
                 <div id="analysisViewer" class="tab-content" style="display: none;">
-                    <div class="trace-viewer">
+                    <div id="analysisContent" class="json-viewer"></div>
+                    <div id="legacyAnalysis" class="trace-viewer" hidden>
                         <div class="code-header">
                             <i class="fas fa-chart-line"></i> <span id="analysisFileName">Analysis Report</span>
                         </div>
@@ -521,7 +528,7 @@
                 // Tab switching
                 document.querySelectorAll('.tab').forEach(tab => {
                     tab.addEventListener('click', (e) => {
-                        this.switchTab(e.target.dataset.tab);
+                        this.switchTab(e.currentTarget.dataset.tab);
                     });
                 });
             }
@@ -663,11 +670,7 @@
                     
                     this.renderExecEnvs(execEnvs);
                     
-                    // Load the first complete exec_env automatically
-                    const firstComplete = execEnvs.find(env => env.complete);
-                    if (firstComplete) {
-                        this.selectExecEnv(firstComplete);
-                    }
+                    document.querySelector('#execEnvList .exec-env-item:not(.disabled)')?.click();
                 } catch (error) {
                     this.showError('Failed to load execution environments: ' + error.message);
                 }
@@ -700,7 +703,7 @@
                     
                     const iterLabel = env.iteration !== undefined ? ` (iter ${env.iteration})` : '';
                     html += `
-                        <div class="${className}" onclick="${isComplete ? `app.selectExecEnv(${JSON.stringify(env).replace(/"/g, '&quot;')})` : ''}">
+                        <div class="${className}">
                             <div class="item-info">
                                 <div class="question-info">
                                     <div class="item-name">Question ${env.question_id}${iterLabel}</div>
@@ -711,7 +714,7 @@
                                     <i class="fas fa-file-code file-icon ${env.files.executable_program ? 'available' : 'missing'}" title="executable_program.py"></i>
                                     <i class="fas fa-database file-icon ${env.files.result_json ? 'available' : 'missing'}" title="result.json"></i>
                                     <i class="fas fa-search file-icon ${env.files.trace_html ? 'available' : 'missing'}" title="trace.html"></i>
-                                    <i class="fas fa-chart-line file-icon ${env.files.analysis_html ? 'available' : 'missing'}" title="analysis_question_*.html"></i>
+                                    <i class="fas fa-chart-line file-icon ${env.files.iteration_result || env.files.final_reasoning || env.files.analysis_html ? 'available' : 'missing'}" title="Analysis"></i>
                                 </div>
                             </div>
                         </div>
@@ -719,80 +722,90 @@
                 }
                 
                 execEnvList.innerHTML = html;
+                execEnvList.querySelectorAll('.exec-env-item').forEach((item, index) => {
+                    const env = execEnvs[index];
+                    if (env.complete) item.addEventListener('click', () => this.selectExecEnv(env, item));
+                });
                 execEnvList.style.display = 'block';
             }
 
-            async selectExecEnv(env) {
+            async selectExecEnv(env, item) {
                 this.selectedExecEnv = env;
-                
-                // Highlight selected item
-                document.querySelectorAll('.exec-env-item').forEach(item => {
-                    item.classList.remove('selected');
-                });
-                event.target.closest('.exec-env-item').classList.add('selected');
-                
-                // Show tabs and load content
+                document.querySelector('#execEnvList .selected')?.classList.remove('selected');
+                item.classList.add('selected');
                 document.getElementById('viewerTabs').style.display = 'flex';
                 document.getElementById('emptyState').style.display = 'none';
-                
-                // Load all files
-                await this.loadAllFiles(env.path);
-            }
+                this.switchTab(this.currentTab);
 
-            async loadAllFiles(basePath) {
+                const code = document.getElementById('codeContent');
+                const variables = document.getElementById('jsonContent');
+                code.textContent = variables.textContent = '';
+                document.getElementById('traceIframe').src =
+                    `/api/serve_html?path=${encodeURIComponent(env.path + '/trace.html')}`;
+                this.loadAnalysis(env);
                 try {
-                    // Load code
-                    await this.loadFile(`${basePath}/executable_program.py`, 'code');
-                    
-                    // Load JSON
-                    await this.loadFile(`${basePath}/result.json`, 'json');
-                    
-                    // Load trace
-                    this.loadTrace(`${basePath}/trace.html`);
-                    
-                    // Load analysis if available
-                    if (this.selectedExecEnv && this.selectedExecEnv.analysis_html_name) {
-                        this.loadAnalysis(`${basePath}/${this.selectedExecEnv.analysis_html_name}`);
-                    }
-                    
-                    // Switch to the current tab
-                    this.switchTab(this.currentTab);
+                    const [program, result] = await Promise.all([
+                        this.readFile(env.path + '/executable_program.py'),
+                        this.readFile(env.path + '/result.json')
+                    ]);
+                    if (this.selectedExecEnv !== env) return;
+                    code.textContent = program;
+                    window.Prism?.highlightElement(code);
+                    variables.innerHTML = this.formatJSON(result);
                 } catch (error) {
-                    this.showError('Failed to load files: ' + error.message);
+                    if (this.selectedExecEnv === env) code.textContent = variables.textContent = error.message;
                 }
             }
 
-            async loadFile(filePath, type) {
-                try {
-                    const response = await fetch(`/api/file?path=${encodeURIComponent(filePath)}`);
-                    const data = await response.json();
-                    
-                    if (data.error) {
-                        this.showError(data.error);
-                        return;
-                    }
-
-                    if (type === 'code' && data.type === 'python') {
-                        document.getElementById('codeContent').textContent = data.content;
-                        Prism.highlightElement(document.getElementById('codeContent'));
-                    } else if (type === 'json' && data.type === 'json') {
-                        document.getElementById('jsonContent').innerHTML = this.formatJSON(data.content);
-                    }
-                } catch (error) {
-                    this.showError(`Failed to load ${type}: ` + error.message);
-                }
+            async readFile(path) {
+                const response = await fetch(`/api/file?path=${encodeURIComponent(path)}`);
+                const file = await response.json();
+                if (!response.ok || file.error) throw new Error(file.error || response.statusText);
+                return file.content;
             }
 
-            loadTrace(filePath) {
-                const iframe = document.getElementById('traceIframe');
-                iframe.src = `/api/serve_html?path=${encodeURIComponent(filePath)}`;
-            }
-
-            loadAnalysis(filePath) {
+            async loadAnalysis(env) {
+                const content = document.getElementById('analysisContent');
+                const legacy = document.getElementById('legacyAnalysis');
                 const iframe = document.getElementById('analysisIframe');
-                const fileName = document.getElementById('analysisFileName');
-                iframe.src = `/api/serve_html?path=${encodeURIComponent(filePath)}`;
-                fileName.textContent = filePath.split('/').pop();
+                const useLegacy = env.analysis_html_name && !env.files.final_reasoning;
+                legacy.hidden = !useLegacy;
+                content.hidden = Boolean(useLegacy);
+                content.replaceChildren();
+                if (useLegacy) {
+                    document.getElementById('analysisFileName').textContent = env.analysis_html_name;
+                    iframe.src = `/api/serve_html?path=${encodeURIComponent(env.path + '/' + env.analysis_html_name)}`;
+                    return;
+                }
+                iframe.removeAttribute('src');
+                const questionDir = env.path.split('/').slice(0, -1);
+                try {
+                    const [round, final] = await Promise.all([
+                        env.files.iteration_result && this.readFile(env.path + '/iteration_result.json'),
+                        env.files.final_reasoning && this.readFile([...questionDir, 'final_reasoning.json'].join('/'))
+                    ]);
+                    if (this.selectedExecEnv !== env) return;
+                    const section = (title, value) => {
+                        const heading = document.createElement('h4');
+                        heading.textContent = title;
+                        const body = document.createElement('pre');
+                        body.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+                        content.append(heading, body);
+                    };
+                    if (round) {
+                        section(`Iteration ${env.iteration} decision`, round.ra_decision_type);
+                        if (round.ra_full_output) section('Reasoning', round.ra_full_output);
+                        if (round.ra_request) section('Requested measurement', round.ra_request);
+                        section('Retained evidence', round.cumulative_analysis_data);
+                    }
+                    if (final) {
+                        section('Final answer', final.answer ?? 'No answer');
+                        section('Final reasoning', final.output);
+                    }
+                    if (!round && !final) content.textContent = 'No analysis recorded for this iteration.';
+                } catch (error) {
+                    if (this.selectedExecEnv === env) content.textContent = error.message;
+                }
             }
 
             switchTab(tabName) {

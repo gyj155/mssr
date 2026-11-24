@@ -12,6 +12,7 @@ import sys
 _project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
+sys.path.insert(0, os.path.join(_project_root, "vggt"))
 import groundingdino.datasets.transforms as T
 from src.prompts.vqa_prompt import (
     FIND_OBJ_PROMPT_MMSI,
@@ -35,12 +36,28 @@ class PredefinedModule:
             with open(self.trace_path, "a+", encoding="utf-8") as f:
                 f.write(f"{html}\n")
 
+    def _camera_view(self, matrix):
+        modules = getattr(self, "modules_list", None)
+        if modules is None:
+            return None
+        geometry = modules.modules_dict.get("get_geo_info")
+        extrinsics = getattr(geometry, "extrinsics", None)
+        if extrinsics is None:
+            return None
+        matrix = np.asarray(matrix)[:3, :4]
+        indices = [i for i, value in enumerate(extrinsics)
+                   if value.shape == matrix.shape and np.allclose(value, matrix, rtol=1e-6, atol=1e-7)]
+        if not indices:
+            return None
+        return {"image_indices": indices, "figure_numbers": [i + 1 for i in indices]}
+
 class LocateModule(PredefinedModule):
     def __init__(
         self,
         dataset,
         grounding_dino=None,
         trace_path=None,
+        vqa_model=DEFAULT_MODEL,
     ):
         super().__init__("loc", trace_path)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -49,6 +66,8 @@ class LocateModule(PredefinedModule):
         self.grounding_dino = grounding_dino
         self.BOX_THRESHOLD = 0.25
         self.TEXT_THRESHOLD = 0.25
+        self.vqa_model = vqa_model
+        self.selection_generator = None
 
 
     def _parse_bounding_boxes(self, boxes, width, height):
@@ -86,9 +105,10 @@ class LocateModule(PredefinedModule):
         return img, im_t
 
     def locate_bboxs(self, image, object_prompt):
+        self._last_verification = None
         original_object_prompt = object_prompt
         width, height = image.size
-        prompt = f"{object_prompt.replace(' ', '-')} ."
+        prompt = object_prompt.strip().rstrip(".") + " ."
         _, img_gd = self.transform_image(image)
 
         with torch.autocast(device_type="cuda", enabled=True, dtype=torch.float16):
@@ -112,23 +132,72 @@ class LocateModule(PredefinedModule):
         if len(bboxes) > 1 and original_object_prompt[-1] != 's':
             original_object_prompt += 's'
         self.write_trace(f"<p>{len(bboxes)} {original_object_prompt} found<p>")
-        self.write_trace(f"<p>Boxes: {bboxes}, return the first box<p>")
+        selected = self._select_candidate(image, object_prompt, bboxes, logits)
+        if selected is None:
+            self.write_trace("<p>No visually supported candidate for the requested instance</p>")
+            return []
+        self.write_trace(f"<p>Boxes: {bboxes}, selected index: {selected}, confidence: {float(logits[selected]):.4f}</p>")
 
-        return bboxes[0]
+        return bboxes[selected]
+
+    def _select_candidate(self, image, description, boxes, logits):
+        import html
+        from PIL import ImageDraw, ImageFont
+        self._last_verification = None
+        if self.selection_generator is None:
+            self.selection_generator = Generator(self.vqa_model, temperature=0.7)
+        indices = sorted(range(len(boxes)), key=lambda i: float(logits[i]), reverse=True)[:8]
+        prompt = "Select the detector candidate that actually depicts the requested object instance. Check category, appearance and positional qualifiers against the image. The following images show the same scene, each with one candidate outlined in magenta and labeled with its ID. A detector proposal is not a confirmed identity. Reject a wrong instance, an unrelated object or a box covering the scene instead of the requested object. If none matches, return null. For the selected candidate, distinguish a directly visible object from an object seen only in a mirror or other reflection. Use mirror boundaries and reflected scene content; a painting frame or a nearby mirror alone does not establish a reflection. Prefer a direct view of the same instance when available. Do not choose a benchmark answer. Return only <answer>{\"selected_index\": integer or null, \"visibility\": \"direct, reflection, uncertain or not_matched\", \"reason\": \"brief visual evidence\"}</answer>. Requested object: " + description
+        content = [{"type": "text", "text": prompt}]
+        try:
+            font = ImageFont.truetype("DejaVuSans-Bold.ttf", 20)
+        except OSError:
+            font = ImageFont.load_default()
+        for index in [None] + indices:
+            marked = image.copy().convert("RGB")
+            if index is not None:
+                box = boxes[index]
+                draw = ImageDraw.Draw(marked)
+                draw.rectangle(box, outline=(255, 0, 255), width=4)
+                x, y = max(0, box[0]), max(0, box[1])
+                draw.rectangle([x, y, x + 100, y + 26], fill=(255, 255, 255))
+                draw.text((x + 2, y + 1), f"ID {index}", font=font, fill=(0, 0, 0))
+            buffer = io.BytesIO()
+            marked.save(buffer, format="PNG")
+            content.extend([{"type": "text", "text": "Original image" if index is None else f"Candidate ID {index}"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()}}])
+        output, _ = self.selection_generator.generate(None, [{"role": "user", "content": content}])
+        self.write_trace("<p>Candidate verification for " + html.escape(description) + "</p><pre>" + html.escape(output) + "</pre>")
+        matches = re.findall(r"<answer>(.*?)</answer>", output, re.DOTALL | re.IGNORECASE)
+        payload = matches[-1] if matches else re.sub(r"^```(?:json)?\s*|\s*```$", "", output.strip(), flags=re.IGNORECASE)
+        try:
+            result = json.loads(payload)
+            selected = result.get("selected_index") if isinstance(result, dict) else None
+            visibility = result.get("visibility", "uncertain") if isinstance(result, dict) else "uncertain"
+            self._last_verification = {"image": image, "object_description": description,
+                                       "visibility": visibility if visibility in ("direct", "reflection", "uncertain", "not_matched") else "uncertain",
+                                       "reason": str(result.get("reason", "")) if isinstance(result, dict) else ""}
+            if visibility == "reflection":
+                self.write_trace("<p>Reflected object has no verified physical world position; request a direct view or reflection-aware visual evidence.</p>")
+                return None
+            return selected if type(selected) is int and selected in indices else None
+        except (ValueError, TypeError):
+            self.write_trace("<p>Candidate verification did not return a valid selection</p>")
+            return None
 
 class FindObjModule(PredefinedModule):
     def __init__(
         self,
         trace_path=None,
         modules_list=None,
-        vqa_model="gemini-3.1-flash-lite-preview",
+        vqa_model=DEFAULT_MODEL,
     ):
         super().__init__("find_obj", trace_path)
-        self.generator = Generator(vqa_model, temperature=1.0)
+        self.generator = Generator(vqa_model, temperature=0.7)
 
     def find(self, images, object_prompts):   
         image_ids_str = ", ".join(map(str, range(len(images))))
-        object_prompts_str = ",".join(object_prompts)
+        object_prompts_str = json.dumps(object_prompts, ensure_ascii=False)
         prompt = FIND_OBJ_PROMPT_MMSI.format(object_prompts=object_prompts_str, image_ids=image_ids_str)
         
         content = [{"type": "text", "text": prompt}]
@@ -138,6 +207,7 @@ class FindObjModule(PredefinedModule):
             buffered = io.BytesIO()
             image.save(buffered, format="PNG")
             base64_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
+            content.append({"type": "text", "text": f"Image {i}"})
             content.append({
                 "type": "image_url",
                 "image_url": {"url": f"data:image/png;base64,{base64_image}"},
@@ -150,20 +220,54 @@ class FindObjModule(PredefinedModule):
         output, _ = self.generator.generate("", messages)
 
         self.write_trace(f"<p><b>Find Object Prompt:</b> {prompt}</p>")
+        self.write_trace(f"<p><b>Find Object Response:</b> {output}</p>")
         
         
         try:
             answer_json_str = re.findall(r"<answer>(.*?)</answer>", output, re.DOTALL)[0].strip()
             answer_dict = json.loads(answer_json_str)
+            if not isinstance(answer_dict, dict):
+                raise ValueError("Object selection must be a dictionary")
+            for key, index in answer_dict.items():
+                if key not in object_prompts or type(index) is not int or not 0 <= index < len(images):
+                    raise ValueError(f"Invalid object selection: {key!r}: {index!r}")
             self.write_trace(f"<p><b>Found objects: {answer_dict}</b></p>")
             return answer_dict
-        except (IndexError, json.JSONDecodeError) as e:
+        except (IndexError, ValueError) as e:
             self.write_trace(f"<p><b>Error parsing model output: {e}. Output was: {output}</b></p>")
             return {}
 
+class ImageInspectionModule(PredefinedModule):
+    def __init__(self, trace_path=None, model_name=DEFAULT_MODEL):
+        super().__init__("inspect_images", trace_path)
+        self.generator = Generator(model_name)
+
+    def inspect(self, images, request, image_ids=None):
+        import html
+        if not isinstance(request, str) or not request.strip():
+            raise ValueError("inspect_images requires a specific visual observation request")
+        indices = list(range(len(images))) if image_ids is None else list(image_ids)
+        if not indices or any(type(i) is not int or not 0 <= i < len(images) for i in indices):
+            raise ValueError("image_ids must select valid original image indices")
+        content = [{"type": "text", "text": request}]
+        for index in indices:
+            buffer = io.BytesIO()
+            images[index].save(buffer, format="PNG")
+            encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+            content.extend([{"type": "text", "text": f"Figure {index + 1}, zero-based image index {index}"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}}])
+        prompt = "Inspect the images and provide only the requested visual evidence. Do not choose a multiple-choice answer or invent 3D coordinates, distances or invisible relationships. For counts, list distinguishable instances with appearance/location and one-based figure numbers, reconcile repeated views and reflections, and give a total or supported range with unresolved ambiguities. The number of images is not an object count. For motion, use common landmarks and distinguish camera pan/tilt, translation, and an object's visible heading. Use concise structured observations and state what the images cannot establish."
+        output, _ = self.generator.generate(None, [{"role": "system", "content": prompt},
+                                                   {"role": "user", "content": content}])
+        result = {"observations": output, "image_indices": indices,
+                  "figure_numbers": [i + 1 for i in indices], "source": "visual inspection, not a geometric measurement"}
+        self.write_trace("<h3>Visual inspection</h3><p>" + html.escape(request) + "</p><pre>" + html.escape(output) + "</pre>")
+        return result
+
 class RelativeCamMovementModule(PredefinedModule):
-    def __init__(self, trace_path=None):
+    def __init__(self, trace_path=None, modules_list=None):
         super().__init__("relative_cam_movement", trace_path)
+        self.modules_list = modules_list
 
     def calculate(self, cam_extrinsic0, cam_extrinsic1, z_is_positive_forward=True):
         """
@@ -226,12 +330,42 @@ class RelativeCamMovementModule(PredefinedModule):
             "around_y": float(around_y),
             "around_z": float(around_z)
         }
+        result["translation_xyz"] = [float(tx), float(ty), float(tz)] if z_is_positive_forward else [float(tx), float(-ty), float(-tz)]
+        result["reference_frame"] = "reference camera local frame"
+        result["reference_view"] = self._camera_view(E0)
+        result["target_view"] = self._camera_view(E1)
+        result["coordinate_convention"] = "+X right, +Y down, +Z forward" if z_is_positive_forward else "+X right, +Y up, -Z forward"
+        result["translation_magnitude"] = float(np.linalg.norm(translation_vector))
+        rotations = [("yaw", rotate_right, "right", "left"), ("pitch", rotate_up, "up", "down"),
+                     ("roll", rotate_roll, "clockwise", "counterclockwise")]
+        axis, angle, positive, negative = max(rotations, key=lambda item: abs(item[1]))
+        result["largest_rotation"] = {"axis": axis, "magnitude_deg": float(abs(angle)), "direction": positive if angle >= 0 else negative}
+        if np.hypot(tx, tz) > 1e-8:
+            bearing = float(np.degrees(np.arctan2(tx, tz)))
+            labels = ["front", "front right", "right", "back right", "back", "back left", "left", "front left"]
+            result["bearing_deg"] = bearing
+            result["horizontal_direction"] = labels[int(np.floor((bearing + 22.5) / 45)) % 8]
+        else:
+            result["bearing_deg"] = None
+            result["horizontal_direction"] = "no horizontal displacement"
         self.write_trace(f"<p>Result: {result}</p>")
         return result
 
 class RelativeObjectPositionModule(PredefinedModule):
-    def __init__(self, trace_path=None):
+    def __init__(self, trace_path=None, modules_list=None):
         super().__init__("relative_object_position", trace_path)
+        self.modules_list = modules_list
+
+    def calculate_for_image(self, object_position, image_id):
+        geometry = self.modules_list.modules_dict["get_geo_info"]
+        extrinsics = getattr(geometry, "extrinsics", None)
+        if extrinsics is None:
+            raise ValueError("Run scene reconstruction before requesting a camera view")
+        if type(image_id) is not int or not 0 <= image_id < len(extrinsics):
+            raise ValueError("image_id must be the original zero-based reference camera index")
+        result = self.calculate(extrinsics[image_id], object_position)
+        result["reference_view"] = {"image_indices": [image_id], "figure_numbers": [image_id + 1]}
+        return result
 
     def calculate(self, cam_extrinsic, object_position):
         """
@@ -246,7 +380,7 @@ class RelativeObjectPositionModule(PredefinedModule):
             
         if E_w2c.shape != (4, 4):
             raise ValueError(
-                f"Extrinsic matrix must be 4x4 or 3x4. Got {E_w2c.shape}"
+                f"Extrinsic matrix must be 4x4 or 3x4. Got {E_w2c.shape}. For observer position and facing vectors use relative_position_from_observer."
             )
         
         if P_world.shape != (3,):
@@ -267,8 +401,45 @@ class RelativeObjectPositionModule(PredefinedModule):
             "forward": float(forward),
             "right": float(right),
             "up": float(up),
+            "reference_frame": "camera local frame",
+            "reference_view": self._camera_view(E_w2c),
+            "coordinate_convention": "+X right, +Y down, +Z forward",
         }
+        if np.hypot(tx, tz) > 1e-8:
+            bearing = float(np.degrees(np.arctan2(tx, tz)))
+            labels = ["front", "front right", "right", "back right", "back", "back left", "left", "front left"]
+            result["bearing_deg"] = bearing
+            result["angles_deg"] = {label: float(abs((bearing - index * 45 + 180) % 360 - 180))
+                                    for index, label in enumerate(labels)}
+            result["horizontal_direction"] = labels[int(np.floor((bearing + 22.5) / 45)) % 8]
+        else:
+            result["bearing_deg"] = None
+            result["angles_deg"] = {}
+            result["horizontal_direction"] = "same horizontal position"
         self.write_trace(f"<p>Result: {result}</p>")
+        return result
+
+    def calculate_from_observer(self, observer_position, observer_facing, object_position, ground_normal):
+        origin, facing, target, up = [np.asarray(value, dtype=float) for value in
+                                      (observer_position, observer_facing, object_position, ground_normal)]
+        if any(value.shape != (3,) or not np.isfinite(value).all() for value in (origin, facing, target, up)):
+            raise ValueError("Observer position, facing, target position and ground normal must be finite 3-element vectors")
+        up_norm = np.linalg.norm(up)
+        if up_norm < 1e-8:
+            raise ValueError("Observer frame requires a nonzero ground normal")
+        up = up / up_norm
+        forward = facing - np.dot(facing, up) * up
+        forward_norm = np.linalg.norm(forward)
+        if forward_norm < 1e-8:
+            raise ValueError("Observer facing has no horizontal component")
+        forward = forward / forward_norm
+        right = np.cross(forward, up)
+        rotation = np.stack([right, -up, forward])
+        extrinsic = np.column_stack([rotation, -rotation @ origin])
+        result = self.calculate(extrinsic, target)
+        result.update(reference_frame="explicit observer position and facing", reference_view=None,
+                      observer_position=origin.tolist(), observer_facing=forward.tolist())
+        self.write_trace(f"<p>Observer-frame result: {result}</p>")
         return result
 
 class GetGeoInfoModule(PredefinedModule):
@@ -276,6 +447,19 @@ class GetGeoInfoModule(PredefinedModule):
         super().__init__("get_geo_info", trace_path)
         self.vggt_model = vggt_model
         self.device = device
+
+    def get_camera_pose(self, image_id):
+        if type(image_id) is not int or not 0 <= image_id < len(self.extrinsics):
+            raise ValueError("image_id must select an original camera view")
+        extrinsic = np.asarray(self.extrinsics[image_id], dtype=float)
+        if extrinsic.shape not in ((3, 4), (4, 4)) or not np.isfinite(extrinsic).all():
+            raise ValueError("Camera extrinsic must be a finite 3x4 or 4x4 world-to-camera matrix")
+        rotation = extrinsic[:3, :3]
+        return {"position": -rotation.T @ extrinsic[:3, 3],
+                "forward": rotation[2].copy(), "right": rotation[0].copy(), "up": -rotation[1].copy(),
+                "world_to_camera": extrinsic[:3, :4].copy(),
+                "reference_view": {"image_indices": [image_id], "figure_numbers": [image_id + 1]},
+                "reference_frame": "world position and world-space camera axes; camera +X right, +Y down, +Z forward"}
 
     def extract(self, images):
         """
@@ -309,6 +493,7 @@ class GetGeoInfoModule(PredefinedModule):
         )
         depth_maps = predictions["depth"]
         extrinsics_np = extrinsics.cpu().numpy().squeeze(0)
+        self.extrinsics = extrinsics_np
         intrinsics_np = intrinsics.cpu().numpy().squeeze(0)
         depth_maps_np = depth_maps.cpu().numpy().squeeze(0)#(N, W, H, 1)
 
@@ -329,6 +514,17 @@ class CalibrateDirectionsModule(PredefinedModule):
         Calibrates the cardinal directions (North, South, East, West) based on known spatial relationship.
         """
         self.write_trace("<p>Calibrating directions...</p>")
+        for name, value in (("target_3d_point", target_3d_point), ("center_3d_point", center_3d_point), ("ground_normal", ground_normal)):
+            if value is not None:
+                point = np.asarray(value, dtype=float)
+                if point.shape != (3,) or not np.isfinite(point).all():
+                    raise ValueError(f"{name} must be a finite 3-element vector, not geometry arrays; ground measurements are in ground_info")
+        if ground_normal is not None:
+            ground_normal = np.asarray(ground_normal, dtype=float)
+            normal_length = np.linalg.norm(ground_normal)
+            if normal_length < 1e-8:
+                raise ValueError("ground_normal must be a measured nonzero vector from ground_info")
+            ground_normal = ground_normal / normal_length
 
         # 1. Use provided ground normal or find ground plane using PCA
         if ground_normal is not None:
@@ -379,7 +575,9 @@ class CalibrateDirectionsModule(PredefinedModule):
         known_vec = target_proj - center_proj
         
         # Check if target and center are the same (both None or very close)
-        assert np.linalg.norm(known_vec) > 1e-6, "Target and center are at the same location. Cannot calibrate directions."
+        if not np.isfinite(known_vec).all() or np.linalg.norm(known_vec) <= 1e-6:
+            self.write_trace("<p>UNAVAILABLE: Reference points have no finite separation on the ground plane; directions cannot be calibrated.</p>")
+            return None
             
         known_vec_2d = known_vec - np.dot(known_vec, ground_normal) * ground_normal  # Ensure it's on plane
         known_vec_2d = known_vec_2d / np.linalg.norm(known_vec_2d)  # Normalize
@@ -395,7 +593,11 @@ class CalibrateDirectionsModule(PredefinedModule):
                     (1 - cos_angle) * np.dot(vec, normal) * normal
         
         # Determine directions based on known direction
-        known_dir_lower = known_direction.lower()
+        known_dir_lower = re.sub(r"[\s_-]+", "", known_direction.lower())
+        aliases = {"front": "north", "forward": "north", "back": "south", "behind": "south", "rear": "south",
+                   "right": "east", "left": "west", "frontright": "northeast", "frontleft": "northwest",
+                   "backright": "southeast", "backleft": "southwest", "rearright": "southeast", "rearleft": "southwest"}
+        known_dir_lower = aliases.get(known_dir_lower, known_dir_lower)
         
         if known_dir_lower == "west":
             west = known_vec_2d
@@ -564,6 +766,16 @@ class CalculateDirectionModule(PredefinedModule):
         """
         self.write_trace("<p>Calculating relative direction...</p>")
 
+        if calibration_info is None:
+            return {"direction": "unavailable", "angles_deg": {}, "error": "No valid calibration"}
+        required = {"north", "south", "east", "west"}
+        if ground_normal is None:
+            required.add("ground_normal")
+        if target_3d_point is None or center_3d_point is None:
+            required.add("ground_centroid")
+        if not isinstance(calibration_info, dict) or not required.issubset(calibration_info):
+            raise ValueError("calculate_direction requires calibration keys: " + ", ".join(sorted(required)))
+
         # Extract calibration data
         north = np.array(calibration_info["north"])
         south = np.array(calibration_info["south"])
@@ -576,8 +788,17 @@ class CalculateDirectionModule(PredefinedModule):
             ground_normal = np.array(ground_normal)
         else:
             ground_normal = np.array(calibration_info["ground_normal"])
+
+        vectors = [np.asarray(value, dtype=float) for value in (north, south, east, west, ground_normal)]
+        if any(value.shape != (3,) or not np.isfinite(value).all() or np.linalg.norm(value) < 1e-8 for value in vectors):
+            raise ValueError("Calibration axes and ground normal must be finite nonzero 3-element vectors")
+        north, south, east, west, ground_normal = [value / np.linalg.norm(value) for value in vectors]
+        if not (np.allclose(south, -north, atol=1e-3) and np.allclose(west, -east, atol=1e-3)
+                and abs(np.dot(north, east)) < 1e-3 and abs(np.dot(north, ground_normal)) < 1e-3
+                and np.allclose(east, np.cross(north, ground_normal), atol=1e-3)):
+            raise ValueError("Calibration axes must form one orthogonal frame in the supplied ground plane. Recompute the complete calibration after changing facing, or use relative_position_from_observer; do not mix axes from different frames.")
             
-        ground_centroid = np.array(calibration_info["ground_centroid"])
+        ground_centroid = np.array(calibration_info.get("ground_centroid", center_3d_point))
         
         # Handle scene center case and project points to ground plane
         # If target or center is None, use the scene centroid (from calibration)
@@ -602,7 +823,7 @@ class CalculateDirectionModule(PredefinedModule):
         
         if np.linalg.norm(direction_vec_2d) < 1e-6:
             self.write_trace("<p>Target and center are at the same location</p>")
-            return "same location"
+            return {"direction": "same location", "angles_deg": {}}
         
         direction_vec_2d = direction_vec_2d / np.linalg.norm(direction_vec_2d)
         
@@ -648,6 +869,11 @@ class CalculateDirectionModule(PredefinedModule):
             "direction": direction,
             "angles_deg": angles_deg
         }
+        for name, vector in {"northeast": north + east, "northwest": north + west,
+                             "southeast": south + east, "southwest": south + west}.items():
+            result["angles_deg"][name] = float(np.degrees(np.arccos(np.clip(
+                np.dot(direction_vec_2d, vector / np.linalg.norm(vector)), -1, 1))))
+        result["bearing_deg"] = float(np.degrees(np.arctan2(np.dot(direction_vec_2d, east), np.dot(direction_vec_2d, north))))
         
         return result
             
@@ -851,9 +1077,22 @@ class GetObject3DPositionModule(PredefinedModule):
         """
     
         # Get current image's depth map
-        current_depth_map = np.array(depth_map[image_id])
-        if len(current_depth_map.shape) == 3 and current_depth_map.shape[-1] == 1:
-            current_depth_map = current_depth_map.squeeze(-1)
+        depth_array = np.asarray(depth_map)
+        view_count = len(extrinsics)
+        if not isinstance(image_id, (int, np.integer)) or not 0 <= image_id < view_count:
+            raise ValueError("image_id must select an original camera view")
+        if depth_array.ndim == 4 and depth_array.shape[0] == view_count and depth_array.shape[-1] == 1:
+            current_depth_map = depth_array[image_id, ..., 0]
+        elif depth_array.ndim == 3 and depth_array.shape[-1] == 1:
+            current_depth_map = depth_array[..., 0]
+        elif depth_array.ndim == 3 and depth_array.shape[0] == view_count:
+            current_depth_map = depth_array[image_id]
+        elif depth_array.ndim == 2:
+            current_depth_map = depth_array
+        else:
+            raise ValueError(f"Expected batched depth (N,H,W,1)/(N,H,W) or selected-view depth (H,W,1)/(H,W); got {depth_array.shape}")
+        if min(current_depth_map.shape) < 2:
+            raise ValueError(f"Invalid depth image shape {current_depth_map.shape}; do not pass a pixel row or column")
         
         depth_height, depth_width = current_depth_map.shape
         mask_height, mask_width = object_mask.shape
@@ -887,13 +1126,8 @@ class GetObject3DPositionModule(PredefinedModule):
             self.write_trace(f"<p>No valid 3D points found in mask for '{object_description}'</p>")
             return None, None
         
-        # Calculate robust position using median to handle outliers
-        if len(valid_points) >= 3:
-            object_3d_position = np.median(valid_points, axis=0)
-            self.write_trace(f"<p>Used median of {len(valid_points)} points</p>")
-        else:
-            object_3d_position = np.mean(valid_points, axis=0)
-            self.write_trace(f"<p>Used mean of {len(valid_points)} points</p>")
+        object_3d_position = np.mean(valid_points, axis=0)
+        self.write_trace(f"<p>Used mean of {len(valid_points)} points</p>")
         
         return object_3d_position, valid_points
             
@@ -966,19 +1200,26 @@ class SituatedOrientationGroundingModule(PredefinedModule):
     def __init__(self, modules_list, vqa_model, sog_model, trace_path=None):
         super().__init__("situated_orientation_grounding", trace_path)
         self.modules_list = modules_list
-        self.identify_generator = Generator(vqa_model, temperature=1.0)
-        self.sog_generator = Generator(sog_model, temperature=1.0)
+        self.identify_generator = Generator(vqa_model, temperature=0.7)
+        self.sog_generator = Generator(sog_model, temperature=0.7)
         self.visualization_utils = VisualizationUtils(device=getattr(modules_list, 'device', 'cuda'))
 
-    def ground_situated_orientation(self, images, extrinsics, intrinsics, depth_maps, world_points, ground_normal, ground_centroid, orientation_description):
+    def ground_situated_orientation(self, images, extrinsics, intrinsics, depth_maps, world_points, ground_normal, ground_centroid, orientation_description, image_id=None):
         """Ground situated orientation description to 3D direction vector and position."""
         print(f"Situated Orientation Grounding: {orientation_description}")
         self.write_trace(f"<h2>Situated Orientation Grounding: {orientation_description}</h2>")
 
         # Use unified approach to identify object and select best image
-        key_object, image_id, reasoning = self._identify_object_and_best_image(images, orientation_description)
+        if image_id is None:
+            key_object, image_id, reasoning = self._identify_object_and_best_image(images, orientation_description)
+        else:
+            if not isinstance(image_id, int) or not 0 <= image_id < len(images):
+                raise ValueError("SOG image_id must index the original images list")
+            key_object, selected_index, reasoning = self._identify_object_and_best_image([images[image_id]], orientation_description)
+            if selected_index != 0:
+                return None
         
-        if not key_object or image_id is None:
+        if not key_object or not isinstance(image_id, int) or not 0 <= image_id < len(images):
             self.write_trace("<p>Error: Could not identify key object or select best image for orientation</p>")
             return None
 
@@ -990,7 +1231,7 @@ class SituatedOrientationGroundingModule(PredefinedModule):
             images[image_id], extrinsics, intrinsics, depth_maps, image_id, key_object
         )
 
-        if object_point_cloud is None:
+        if object_point_cloud is None or len(object_point_cloud) == 0:
             self.write_trace(f"<p>Found {key_object} in image {image_id} but failed to get 3D point cloud</p>")
             return None
 
@@ -999,14 +1240,11 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         ground_normal_np = ground_normal_np / np.linalg.norm(ground_normal_np)
 
-        distances = np.abs(np.dot(object_point_cloud - ground_centroid_np, ground_normal_np))
-        sorted_indices = np.argsort(distances)
-        percentile_30_idx = int(len(sorted_indices) * 0.3)
-        selected_point_idx = sorted_indices[percentile_30_idx]
-        object_3d_position = object_point_cloud[selected_point_idx]
-
-        self.write_trace(f"<p>Object point cloud size: {len(object_point_cloud)}. Point at 30% distance from ground plane selected as origin.</p>")
-        self.write_trace(f"<p>Selected origin position (30% distance): {object_3d_position}</p>")
+        distances = np.abs((object_point_cloud - ground_centroid_np) @ ground_normal_np)
+        lower_points = object_point_cloud[distances <= np.quantile(distances, 0.3)]
+        center = lower_points.mean(axis=0)
+        object_3d_position = lower_points[np.argmin(np.linalg.norm(lower_points - center, axis=1))]
+        self.write_trace(f"<p>Arrow origin: measured point closest to the center of the object's lower surface: {object_3d_position}</p>")
         source_image = images[image_id]
 
         self.write_trace(f"<p>Object located at position: {object_3d_position} in image {image_id}</p>")
@@ -1020,18 +1258,24 @@ class SituatedOrientationGroundingModule(PredefinedModule):
             source_image, object_3d_position, extrinsics[image_id],
             intrinsics[image_id], ground_normal, filtered_world_points, filtered_colors,
         )
+        if original_overlay_image is None or elevated_overlay_image is None:
+            return None
         
         self._current_ground_normal = np.array(ground_normal)
         selected_arrow_id = self._select_closest_arrow(original_overlay_image, elevated_overlay_image, orientation_description, key_object)
+        if selected_arrow_id is None:
+            return None
         axis_directions_3d_world = self._create_ground_plane_directions(ground_normal, extrinsics[image_id])
         fine_directions_world = self._create_fine_grained_directions_around_selected(selected_arrow_id, axis_directions_3d_world, ground_normal, extrinsics[image_id])
         original_fine_overlay_image, elevated_fine_overlay_image = self._create_fine_grained_overlay(
             source_image, object_3d_position, extrinsics[image_id], intrinsics[image_id],
             fine_directions_world, selected_arrow_id, filtered_world_points, filtered_colors
         )
+        if original_fine_overlay_image is None or elevated_fine_overlay_image is None:
+            return None
         final_arrow_id = self._select_final_direction_arrow(original_fine_overlay_image, elevated_fine_overlay_image, orientation_description, key_object)
 
-        if final_arrow_id >= len(fine_directions_world):
+        if final_arrow_id is None or str(final_arrow_id) not in fine_directions_world:
             self.write_trace(f"<p>Error: Invalid fine-grained arrow selection: {final_arrow_id}</p>")
             return None
         selected_direction_vector = fine_directions_world[str(final_arrow_id)]
@@ -1040,9 +1284,12 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         result = {
             "position": object_3d_position,
+            "position_role": "arrow origin on the localized key object, not an inferred observer position",
+            "orientation_description": orientation_description,
             "direction_vector": selected_direction_vector,
             "key_object": key_object,
             "image_id": image_id,
+            "figure_number": image_id + 1,
             "arrow_id": final_arrow_id,
             "base_arrow_id": selected_arrow_id,
         }
@@ -1084,6 +1331,7 @@ class SituatedOrientationGroundingModule(PredefinedModule):
             buffered = io.BytesIO()
             image.save(buffered, format="PNG")
             base64_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
+            content.append({"type": "text", "text": f"Image {i}"})
             content.append({
                 "type": "image_url",
                 "image_url": {"url": f"data:image/png;base64,{base64_image}"},
@@ -1204,17 +1452,11 @@ class SituatedOrientationGroundingModule(PredefinedModule):
             axis_directions_3d_camera[axis_name] = camera_direction
             self.write_trace(f"<p>Direction {axis_name} - World: [{world_direction[0]:.3f}, {world_direction[1]:.3f}, {world_direction[2]:.3f}] -> Camera: [{camera_direction[0]:.3f}, {camera_direction[1]:.3f}, {camera_direction[2]:.3f}]</p>")
 
-        pixel_arrow_length = 80
-        min_pixel_length = 50
-
-        depth = origin_3d_camera[2]
-        fx, fy = intrinsic[0, 0], intrinsic[1, 1]
-        focal_length = (fx + fy) / 2.0
-
-        target_3d_length = (pixel_arrow_length * depth) / focal_length
-        min_3d_length = (min_pixel_length * depth) / focal_length
-
-        arrow_length_3d = max(target_3d_length, min_3d_length, 0.4)
+        elevated_extrinsic = self.visualization_utils.calculate_elevated_camera_pose(
+            extrinsic_matrix, world_origin, np.asarray(ground_normal), 45.0)
+        arrow_length_3d = self.visualization_utils.calculate_arrow_length(
+            world_origin, axis_directions_3d_world, [extrinsic_matrix, elevated_extrinsic],
+            intrinsic_np, image.size, 80)
 
         self.write_trace(f"<p>Arrow 3D length: {arrow_length_3d:.3f} units (camera coordinates)</p>")
 
@@ -1322,10 +1564,6 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         self.write_trace("<h4>Creating Elevated Camera View</h4>")
 
-        elevated_extrinsic = self.visualization_utils.calculate_elevated_camera_pose(
-            extrinsic_matrix, np.array(object_position), np.array(ground_normal), 45.0
-        )
-
         image_size = (image.width, image.height)
         arrows_info = {
             'origin': object_position,
@@ -1419,8 +1657,7 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         except (IndexError, ValueError, AttributeError) as e:
             self.write_trace(f"<p>Failed to parse VLM response: {output}. Error: {e}</p>")
-            self.write_trace(f"<p>Using fallback arrow ID: 0</p>")
-            return 0
+            return None
 
     def _create_fine_grained_directions_around_selected(self, selected_arrow_id, axis_directions_3d_world, ground_normal, extrinsic):
         """Create 5 fine-grained directions around the selected arrow: base + ±22.5° + ±45°"""
@@ -1494,21 +1731,18 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         if origin_3d_camera[2] <= 0:
             self.write_trace(f"<p>Error: Fine-grained overlay origin is behind camera</p>")
-            return Image.fromarray(cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB))
+            return None, None
 
         fine_directions_camera = {}
         for axis_name, world_direction in fine_directions_world.items():
             camera_direction = self.visualization_utils.world_direction_to_camera(world_direction, extrinsic_matrix)
             fine_directions_camera[axis_name] = camera_direction
 
-        depth = origin_3d_camera[2]
-        fx, fy = intrinsic[0, 0], intrinsic[1, 1]
-        focal_length = (fx + fy) / 2.0
-        pixel_arrow_length = 60  # Slightly smaller for fine-grained view
-        min_pixel_length = 40
-        target_3d_length = (pixel_arrow_length * depth) / focal_length
-        min_3d_length = (min_pixel_length * depth) / focal_length
-        arrow_length_3d = max(target_3d_length, min_3d_length, 0.25)
+        elevated_extrinsic = self.visualization_utils.calculate_elevated_camera_pose(
+            extrinsic_matrix, world_origin, np.asarray(self._current_ground_normal), 45.0)
+        arrow_length_3d = self.visualization_utils.calculate_arrow_length(
+            world_origin, fine_directions_world, [extrinsic_matrix, elevated_extrinsic],
+            intrinsic_np, image.size, 60)
 
         all_points_2d = []
         origin_pixel = self.visualization_utils.camera_3d_to_pixel(origin_3d_camera, intrinsic_np)
@@ -1612,12 +1846,6 @@ class SituatedOrientationGroundingModule(PredefinedModule):
 
         self.write_trace("<h4>Creating Elevated View for Fine-Grained Overlay</h4>")
 
-        ground_normal = self._current_ground_normal
-
-        elevated_extrinsic = self.visualization_utils.calculate_elevated_camera_pose(
-            extrinsic_matrix, np.array(object_position), np.array(ground_normal), 45.0
-        )
-
         image_size = (image.width, image.height)
         arrows_info = {
             'origin': object_position,
@@ -1706,7 +1934,7 @@ class SituatedOrientationGroundingModule(PredefinedModule):
             return arrow_id
         except (IndexError, ValueError, AttributeError):
             self.write_trace(f"<p>Failed to parse VLM response: {output}</p>")
-            return 0
+            return None
 
 class GroundPlaneDetectionModule(PredefinedModule):
     def __init__(self, modules_list, groundingdino_model, sam2_predictor, vggt_model, device, trace_path=None, 
@@ -1933,7 +2161,8 @@ class GroundPlaneDetectionModule(PredefinedModule):
         return np.array(composite.convert('RGB'))
 
 class ModulesList:
-    def __init__(self, models_path=None, trace_path=None, dataset="mmsi-bench", vqa_model="gemini-3.1-flash-lite-preview", sog_model="gemini-3.1-flash-lite-preview"):
+    def __init__(self, models_path=None, trace_path=None, dataset="mmsi-bench",
+                 vqa_model=DEFAULT_MODEL, sog_model=DEFAULT_MODEL, main_model=DEFAULT_MODEL):
         set_devices()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dataset = dataset
@@ -1968,7 +2197,7 @@ class ModulesList:
         else:
             raise ValueError(f"Dataset '{dataset}' not supported. Supported datasets: mmsi-bench")
 
-        self.modules = self.get_module_list(self.dataset, trace_path, vqa_model, sog_model)
+        self.modules = self.get_module_list(self.dataset, trace_path, vqa_model, sog_model, main_model)
         self.module_names = [module.name for module in self.modules]
         self.modules_dict = {module.name: module for module in self.modules}
         self.module_executes = self.get_module_executes(self.dataset)
@@ -1978,13 +2207,18 @@ class ModulesList:
         if dataset == 'mmsi-bench':
             executes["loc"] = self.modules_dict["loc"].locate_bboxs
             executes["find_obj"] = self.modules_dict["find_obj"].find
+            executes["inspect_images"] = self.modules_dict["inspect_images"].inspect
             executes["relative_cam_movement"] = self.modules_dict["relative_cam_movement"].calculate
             executes["get_geo_info"] = self.modules_dict["get_geo_info"].extract
+            executes["get_camera_pose"] = self.modules_dict["get_geo_info"].get_camera_pose
             executes["relative_object_position"] = self.modules_dict["relative_object_position"].calculate
+            executes["object_relative_to_camera"] = self.modules_dict["relative_object_position"].calculate_for_image
+            executes["relative_position_from_observer"] = self.modules_dict["relative_object_position"].calculate_from_observer
             executes["calibrate_directions"] = self.modules_dict["calibrate_directions"].calibrate
             executes["calibrate_from_vector"] = self.modules_dict["calibrate_directions"].calibrate_from_vector
             executes["calculate_direction"] = self.modules_dict["calculate_direction"].calculate
             executes["get_object_3d_position"] = self.modules_dict["get_object_3d_position"].get_position
+            executes["get_object_point_cloud"] = self.modules_dict["get_object_3d_position"].get_point_cloud
             executes["ground_plane_detection"] = self.modules_dict["ground_plane_detection"].detect_ground_plane
             executes["situated_orientation_grounding"] = self.modules_dict["situated_orientation_grounding"].ground_situated_orientation
         else:
@@ -1992,19 +2226,20 @@ class ModulesList:
 
         return executes
 
-    def get_module_list(self, dataset, trace_path, vqa_model, sog_model):
+    def get_module_list(self, dataset, trace_path, vqa_model, sog_model, main_model=DEFAULT_MODEL):
         if dataset == "mmsi-bench":
             return [
-                LocateModule(dataset=dataset,grounding_dino=self.grounding_dino,trace_path=trace_path,),
+                LocateModule(dataset=dataset,grounding_dino=self.grounding_dino,trace_path=trace_path,vqa_model=vqa_model),
                 FindObjModule(trace_path=trace_path, modules_list=self, vqa_model=vqa_model),
-                RelativeCamMovementModule(trace_path),
+                ImageInspectionModule(trace_path=trace_path, model_name=main_model),
+                RelativeCamMovementModule(trace_path, modules_list=self),
                 GetGeoInfoModule(self.vggt_model, self.device, trace_path),
-                RelativeObjectPositionModule(trace_path),
+                RelativeObjectPositionModule(trace_path, modules_list=self),
                 CalibrateDirectionsModule(trace_path),
                 CalculateDirectionModule(trace_path),
                 GetObject3DPositionModule(modules_list=self, sam2_predictor=self.sam2_predictor, device=self.device, trace_path=trace_path),
                 GroundPlaneDetectionModule(self, self.grounding_dino, self.sam2_predictor, self.vggt_model, self.device, trace_path, prompt="ground floor"),
-                SituatedOrientationGroundingModule(modules_list=self, trace_path=trace_path, vqa_model=vqa_model, sog_model=sog_model),
+                SituatedOrientationGroundingModule(modules_list=self, trace_path=trace_path, vqa_model=sog_model, sog_model=sog_model),
             ]
         else:
             raise ValueError(f"Dataset '{dataset}' not supported. Supported datasets: mmsi-bench")
@@ -2012,5 +2247,3 @@ class ModulesList:
     def set_trace_path(self, trace_path):
         for module in self.modules:
             module.trace_path = trace_path
-
-

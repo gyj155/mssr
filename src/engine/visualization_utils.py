@@ -526,6 +526,32 @@ class VisualizationUtils:
         concatenated = np.hstack([img1, img2])
         return concatenated
     
+    def calculate_arrow_length(self, origin, directions, camera_poses, intrinsic, image_size, pixel_length):
+        origin = np.asarray(origin, dtype=float)
+        focal = float(np.mean([intrinsic[0, 0], intrinsic[1, 1]]))
+        if not np.isfinite(focal) or focal <= 0:
+            raise ValueError("Arrow rendering requires a positive finite focal length")
+        depth = self.world_to_camera_coordinates(origin, camera_poses[0])[2]
+        length = pixel_length * depth / focal
+        for pose in camera_poses:
+            camera_origin = self.world_to_camera_coordinates(origin, pose)
+            if not np.all(np.isfinite(camera_origin)) or camera_origin[2] <= 0:
+                raise ValueError("Arrow origin must be in front of every rendering camera")
+            for direction in directions.values():
+                camera_direction = self.world_direction_to_camera(np.asarray(direction), pose)
+                if not np.all(np.isfinite(camera_direction)):
+                    raise ValueError("Arrow directions must be finite")
+                if camera_direction[2] < 0:
+                    length = min(length, 0.5 * camera_origin[2] / -camera_direction[2])
+        for _ in range(16):
+            info = {"origin": origin, "directions": directions, "arrow_length": length}
+            sizes = [self._calculate_required_size_with_arrows(image_size, pose, intrinsic, info)[0]
+                     for pose in camera_poses]
+            if all(w <= 3 * image_size[0] and h <= 3 * image_size[1] for w, h in sizes):
+                return float(length)
+            length *= 0.5
+        raise ValueError("Arrow projection cannot fit a bounded rendering canvas")
+
     def _calculate_required_size_with_arrows(self, original_size: Tuple[int, int], 
                                            extrinsic: np.ndarray, intrinsic: np.ndarray,
                                            arrows_info: Dict) -> Tuple[Tuple[int, int], Tuple[int, int, int, int]]:
@@ -563,7 +589,7 @@ class VisualizationUtils:
         
         # Skip calculation if origin is behind camera
         if origin_3d_camera[2] <= 0:
-            return original_size
+            return original_size, (0, 0, 0, 0)
         
         # Collect all 2D points that need to be visible
         all_points_2d = []

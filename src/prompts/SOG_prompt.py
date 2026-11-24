@@ -164,6 +164,7 @@ Analysis:
 Instructions:
 1. Carefully examine each image
 2. Identify the most relevant object for the orientation description
+Preserve every visible instance qualifier needed to identify that object, including color, pattern and left/right position. Return "white car" rather than "car" when the description identifies the white car, and "left chair" rather than "chair" when several chairs are visible. These words will also select the localization box; dropping them can place the orientation on a different instance. Do not invent an object when the requested instance is absent.
 3. Determine which image shows this object most clearly and completely
 4. Consider how directional arrows would be placed around this object
 

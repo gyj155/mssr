@@ -15,6 +15,7 @@ if module_path not in sys.path:
 
 from agents.agents import ProgramAgent, AnalysisAgent
 from engine.engine import Engine
+from engine.engine_utils import add_model_arguments
 from engine.predefined_modules import ModulesList
 from prompts.modules import MODULES_SIGNATURES_MMSI
 
@@ -78,18 +79,7 @@ def main():
                        help="Path to directory containing models")
     parser.add_argument("--results-pth", default="src/results/",
                        help="Path to directory to save results")
-    parser.add_argument("--model-name", default="gemini-3.1-flash-lite-preview",
-                       choices=[
-                           "gemini-3.1-flash-lite-preview",
-                           "gemini-2.5-flash",
-                           "gemini-2.5-pro",
-                           "gemini-2.0-flash",
-                           "gpt-4o",
-                           "gpt-4o-mini",
-                       ],
-                       help="Model name (default: %(default)s)")
-    parser.add_argument("--prompt-mode", default="text", choices=["text", "with-image"],
-                       help="Prompt mode (default: %(default)s)")
+    add_model_arguments(parser)
     parser.add_argument("--max-iterations", type=int, default=5,
                        help="Maximum PA-RA iterations per question (default: %(default)s)")
     parser.add_argument("--subset-ratio", type=float, default=1.0,
@@ -127,7 +117,11 @@ def main():
     # Initialize heavy models once
     print("Initializing modules (this may take a while)...")
     modules_list = ModulesList(
-        models_path=args.models_path, dataset=args.dataset, vqa_model=args.model_name
+        models_path=args.models_path,
+        dataset=args.dataset,
+        vqa_model=args.find_obj_model,
+        sog_model=args.sog_model,
+        main_model=args.model_name,
     )
     print("Modules initialized.")
 
@@ -161,7 +155,6 @@ def main():
             results_folder_path=question_results_path,
             module_list=modules_list,
             dataset=args.dataset,
-            vqa_model=args.model_name,
             models_path=args.models_path
         )
 
@@ -229,7 +222,10 @@ def main():
         f.write(f"Successfully Answered: {len(successful)}\n")
         f.write(f"Correct: {correct_count}\n")
         f.write(f"Overall Accuracy: {correct_count / total:.4f}\n")
-        f.write(f"Model: {args.model_name}\n\n")
+        f.write(f"Model: {args.model_name}\n")
+        f.write(f"SOG model: {args.sog_model}\n")
+        f.write(f"Object search model: {args.find_obj_model}\n")
+        f.write(f"Prompt mode: {args.prompt_mode}; max iterations: {args.max_iterations}\n")
         f.write("=== Accuracy by Question Type ===\n")
         for q_type, stats in sorted(question_type_stats.items()):
             acc = stats["correct"] / stats["total"] if stats["total"] > 0 else 0.0
@@ -245,18 +241,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-"""
-Usage examples:
-
-# Full run with gemini-2.5-flash
-CUDA_VISIBLE_DEVICES=0 python src/batch_2agent_runner.py \\
-    --model-name gemini-2.5-flash \\
-    --annotations-json dataset/MMSI-Bench/mmsi_bench.json
-
-# ViewSpatial-Bench evaluation
-CUDA_VISIBLE_DEVICES=0 python src/batch_2agent_runner.py \\
-    --model-name gemini-2.5-flash \\
-    --annotations-json dataset/ViewSpatial-Bench/ViewSpatial-Bench_processed.json \\
-    --image-pth dataset/ViewSpatial-Bench
-"""
